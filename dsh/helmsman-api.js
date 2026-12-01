@@ -12,8 +12,8 @@
 //   GET  /api/chats/:sid               → TaskState (simple chat)
 //   GET  /api/projects/:pid/chats      → ChatSummary[]
 import { execSync, execFileSync } from 'node:child_process'
-import { readdirSync, statSync, readFileSync } from 'node:fs'
-import { join, dirname, resolve, basename } from 'node:path'
+import { readdirSync, statSync, readFileSync, realpathSync } from 'node:fs'
+import { join, dirname, resolve, basename, sep, delimiter } from 'node:path'
 import { homedir } from 'node:os'
 import { SessionId } from '@deepseek-ai/dsh-session'
 
@@ -59,6 +59,20 @@ export function apply(ctx) {
   const board = ctx.get('helmsmanBoard')
   const tasks = ctx.get('helmsmanTasks')
   const storage = ctx.get('helmsmanStorage')?.storage
+  // ---------- filesystem confinement ----------
+  // Directory browsing / project registration / task cwd are confined to HELMSMAN_FS_ROOTS (path-delimiter separated,
+  // default: the user's home directory). Symlinks are resolved first, so a link can't lead out of a root.
+  const realOf = (p) => { try { return realpathSync(p) } catch { return resolve(p) } }
+  const fsRoots = () => (process.env.HELMSMAN_FS_ROOTS ? process.env.HELMSMAN_FS_ROOTS.split(delimiter).filter(Boolean) : [homedir()]).map(realOf)
+  const within = (p, root) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep)
+  const inFsRoots = (p) => { const r = realOf(p); return fsRoots().some((root) => within(r, root)) }
+  const isDir = (p) => { try { return statSync(p).isDirectory() } catch { return false } }
+  /** A task may only run inside a registered project (or one of its worktrees). */
+  const inRegisteredProject = (cwd) => {
+    const r = realOf(cwd)
+    return Object.values(board.projection.projects).some((p) => p.path && within(r, realOf(p.path)))
+  }
+
   const json = (res, code, body) => {
     res.writeHead(code, { 'content-type': 'application/json' })
     res.end(JSON.stringify(body))
@@ -119,6 +133,8 @@ export function apply(ctx) {
             if (!body.name || !body.path) return json(res, 400, { error: 'name and path required' })
             const pathNorm = String(body.path).trim().replace(/\/+$/, '')
             const name = String(body.name).trim()
+            if (!isDir(pathNorm)) return json(res, 400, { error: 'path is not an existing directory' })
+            if (!inFsRoots(pathNorm)) return json(res, 403, { error: 'path is outside the allowed roots (HELMSMAN_FS_ROOTS)' })
             // Removal is recoverable: re-importing the same directory → unarchive + reuse the original id (v1 semantics)
             const archived = storage ? storage.findArchivedProject(pathNorm) : undefined
             let isRestored = false
@@ -314,6 +330,15 @@ export function apply(ctx) {
         if (!p) return json(res, 404, { error: 'project not found' })
         return json(res, 200, repoStatus(p.path))
       }
+      // POST /api/projects/:pid/checkout {branch} —— switch to an EXISTING local branch (never creates one)
+      const coM = pathname.match(/^\/api\/projects\/([^/]+)\/checkout$/)
+      if (coM && req.method === 'POST') {
+        const p = getProject(decodeURIComponent(coM[1]))
+        if (!p) return json(res, 404, { error: 'project not found' })
+        let body
+        try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid body' }) }
+        return json(res, ...checkoutBranch(p.path, body?.branch))
+      }
       // GET/PUT /api/projects/:pid/settings —— project settings (retrieval threshold / brief entry count; migrated from v1, persisted in SQLite)
       const settingsM = pathname.match(/^\/api\/projects\/([^/]+)\/settings$/)
       if (settingsM) {
@@ -489,6 +514,7 @@ export function apply(ctx) {
         try {
           const body = await readBody(req)
           if (!body.cwd || !body.brief) return json(res, 400, { error: 'cwd and brief required' })
+          if (!inRegisteredProject(String(body.cwd))) return json(res, 403, { error: 'cwd is not inside a registered project' })
           const { sid } = await tasks.createTask({
             cwd: body.cwd,
             brief: body.brief,
@@ -844,6 +870,8 @@ export function apply(ctx) {
       const url = new URL(req.url ?? '', 'http://localhost')
       // POST /api/fs/pick —— native folder-picker dialog (macOS)
       if (pathname === '/api/fs/pick' && req.method === 'POST') {
+        // No native dialog off macOS (or headless): tell the client to fall back to /api/fs/list browsing
+        if (process.platform !== 'darwin') return json(res, 501, { error: 'native folder picker unavailable on this host' })
         try {
           const out = execSync('osascript -e \'POSIX path of (choose folder with prompt "Choose project directory")\'', {
             encoding: 'utf8',
@@ -857,7 +885,8 @@ export function apply(ctx) {
       // GET /api/fs/list?path= —— directory browsing
       if (pathname === '/api/fs/list' && req.method === 'GET') {
         const home = homedir()
-        const canon = resolve(url.searchParams.get('path') || home)
+        const canon = resolve(url.searchParams.get('path') || fsRoots()[0] || home)
+        if (!inFsRoots(canon)) return json(res, 403, { error: 'path is outside the allowed roots (HELMSMAN_FS_ROOTS)' })
         const entries = []
         let dirEntries = []
         try {
@@ -872,14 +901,14 @@ export function apply(ctx) {
           entries.push({ name: e.name, path: join(canon, e.name), is_dir: e.isDir, is_symlink: e.isSymlink })
         }
         entries.sort((a, b) => (b.is_dir ? 1 : 0) - (a.is_dir ? 1 : 0) || (a.name < b.name ? -1 : 1))
-        return json(res, 200, { path: canon, parent: dirname(canon), entries })
+        return json(res, 200, { path: canon, parent: inFsRoots(dirname(canon)) && dirname(canon) !== canon ? dirname(canon) : null, entries })
       }
       // GET /api/fs/find?name=&max= —— search by name (breadth-first, depth- and count-limited)
       if (pathname === '/api/fs/find' && req.method === 'GET') {
         const name = url.searchParams.get('name') ?? ''
         if (!name) return json(res, 400, { error: 'empty name' })
         const max = Math.min(Math.max(Number(url.searchParams.get('max') ?? 5), 1), 20)
-        const home = homedir()
+        const home = fsRoots()[0] ?? homedir()
         const found = []
         let visited = 0
         const queue = [[home, 0]]
@@ -1003,6 +1032,23 @@ function repoStatus(workspace) {
   const behind = Number(git(['rev-list', '--count', 'HEAD..origin/' + branch]) || 0)
   const lastCommit = git(['log', '-1', '--format=%s'])
   return { branch, dirty: status.length, staged, untracked, conflicted, ahead, behind, lastCommit, changes, branches, history }
+}
+
+/** Switch to an existing local branch. Returns [httpStatus, body]. Refuses unknown branches and internal helmsman/card-* ones. */
+function checkoutBranch(workspace, branch) {
+  if (typeof branch !== 'string' || !branch.trim()) return [400, { error: 'branch required' }]
+  const run = (args) => execFileSync('git', args, { cwd: workspace, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  try { run(['rev-parse', '--is-inside-work-tree']) } catch { return [400, { error: 'not a git repo' }] }
+  if (branch.startsWith('helmsman/card-')) return [403, { error: 'internal task branch' }]
+  try { run(['check-ref-format', '--branch', branch]); run(['show-ref', '--verify', '--quiet', 'refs/heads/' + branch]) }
+  catch { return [404, { error: `branch '${branch}' does not exist` }] }
+  try {
+    run(['switch', branch])
+    return [200, { ok: true, branch: run(['branch', '--show-current']) }]
+  } catch (e) {
+    const msg = String(e?.stderr || e?.message || 'checkout failed').trim().split('\n').slice(0, 4).join(' ')
+    return [409, { error: msg }]
+  }
 }
 
 export default { name, inject, apply }

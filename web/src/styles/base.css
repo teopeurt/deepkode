@@ -2156,3 +2156,8 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
 
 .m-page { display: flex; align-items: center; gap: 10px; padding: 4px 0; }
 .m-page-info { font-size: var(--fs-xs); color: var(--text3); font-family: var(--mono); }
+
+/* Login screen (AuthGate) */
+.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; background-color: var(--canvas); }
+.login-card { width: 320px; padding: var(--sp-5, 24px); border: 1px solid var(--text3); border-radius: var(--r-md, 8px); background: var(--bg-gray); }
+.login-card h3 { margin: 0 0 16px; color: var(--ink); }

@@ -189,7 +189,16 @@
   name: '@deepseek-ai/dsh-host-webserver'
   config:
     host: 127.0.0.1
-    port: 3081
+    port: !!js "Number(process.env.HELMSMAN_PORT ?? 3081)"
+
+# Authentication gate: wraps the webserver's route/upgrade/fallback lookup, so it MUST be declared right after the webserver
+# and before every plugin that registers routes. Fails closed without a credential (run `node auth-setup.mjs`).
+- id: helmsman-auth
+  name: ./helmsman-auth.js
+
+# Static SPA host for a built web/dist (same origin as /api). No-op when web/dist does not exist.
+- id: helmsman-static
+  name: ./helmsman-static.js
 
 # Task orchestration: create tasks (agents.create) / drive via comments (followup) / status (session-log projection).
 - id: helmsman-tasks

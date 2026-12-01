@@ -6,7 +6,7 @@ import { Modal } from '../Modal';
 import { Button } from '../Button';
 import { useUi, writeHash } from '../../store/ui';
 import { useProjection } from '../../store/projection';
-import { pickFs } from '../../api/client';
+import { pickFs, listFs, type FsList } from '../../api/client';
 import { Icon } from '../icons';
 
 function baseName(path: string): string {
@@ -30,11 +30,23 @@ export function DirModal() {
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
   const [nameEdited, setNameEdited] = useState(false);
+  const [browse, setBrowse] = useState<FsList | null>(null);
 
   useEffect(() => {
     if (!open) return;
-    setBusy(false); setName(''); setPathInput(''); setNameEdited(false);
+    setBusy(false); setName(''); setPathInput(''); setNameEdited(false); setBrowse(null);
   }, [open]);
+
+  const loadDir = async (p?: string) => {
+    try { setBrowse(await listFs(p)); }
+    catch (e) { toast('Could not list directory: ' + (e instanceof Error ? e.message : String(e)).slice(0, 80)); }
+  };
+  const useBrowsed = () => {
+    if (!browse) return;
+    setPathInput(browse.path);
+    if (!nameEdited) setName(baseName(browse.path));
+    setBrowse(null);
+  };
 
   // Native "choose folder" dialog (opened by the server, returns the absolute path directly)
   const pickDir = async () => {
@@ -48,6 +60,8 @@ export function DirModal() {
         toast('Selected: ' + r.path);
       }
     } catch (e) {
+      // Native dialog unavailable (Linux/headless server) → browse the server's filesystem in-app
+      if (e instanceof Error && e.message.includes('501')) { await loadDir(pathInput.trim() || undefined); return; }
       toast('Could not open the directory picker: ' + (e instanceof Error ? e.message : String(e)).slice(0, 80));
     } finally {
       setPicking(false);
@@ -111,6 +125,23 @@ export function DirModal() {
             <span style={{ fontSize: 11.5, color: 'var(--text3)' }}>Opens the native "choose folder" dialog</span>
           </div>
         </div>
+        {browse ? (
+          <div className="field" style={{ marginTop: 8 }}>
+            <label>{browse.path}</label>
+            <div style={{ maxHeight: 220, overflow: 'auto', border: '1px solid var(--border, #444)', borderRadius: 6, padding: 4 }}>
+              {browse.parent && browse.parent !== browse.path ? (
+                <div className="linkchip" style={{ cursor: 'pointer', display: 'block' }} onClick={() => void loadDir(browse.parent!)}>📁 ..</div>
+              ) : null}
+              {browse.entries.filter((en) => en.is_dir).map((en) => (
+                <div key={en.path} className="linkchip" style={{ cursor: 'pointer', display: 'block' }} onClick={() => void loadDir(en.path)}>📁 {en.name}</div>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+              <Button variant="primary" mini onClick={useBrowsed}>Select this directory</Button>
+              <Button variant="quiet" mini onClick={() => setBrowse(null)}>Close browser</Button>
+            </div>
+          </div>
+        ) : null}
         <div className="field" style={{ marginTop: 8 }}>
           <label>Directory path (filled in after choosing · editable)</label>
           <input

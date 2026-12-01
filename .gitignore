@@ -18,6 +18,9 @@ helmsman.db-shm
 helmsman.db-wal
 dsh/.helmsman.db*
 
+# owner credential hash (auth-setup.mjs)
+.helmsman-auth.json
+
 # tools
 .direnv/
 

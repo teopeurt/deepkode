@@ -38,19 +38,21 @@ and a single process serves the API + the live event stream. The frontend talks 
 ```bash
 # 1. Engine (dsh/) —— a single process containing all Helmsman business plugins
 cd dsh && pnpm install
+node auth-setup.mjs                                 # one-time: set the owner password (the engine refuses to start without it)
 node launcher.mjs cordis.yml                        # → http://127.0.0.1:3081
 
 # 2. Frontend (web/)
 cd web && pnpm install && pnpm dev                  # → http://127.0.0.1:5173
 ```
 
-Open http://127.0.0.1:5173 in a browser → register a project directory → create a card → board / approvals / knowledge base.
+Open http://127.0.0.1:5173 in a browser → sign in (see [docs/SECURITY.md](docs/SECURITY.md)) → register a project directory → create a card → board / approvals / knowledge base.
 (The Vite proxy forwards `/api` and `/api/events` to 3081 —— the engine is the server; there is no separate product-service process.)
 
 ### Tests
 
 ```bash
 # Engine plugin chain validation (each plugin ships its own cordis composition for validation, see dsh/*.cordis.yml)
+cd dsh && node --test test/auth.test.mjs            # authentication end-to-end tests (boots the engine on throwaway ports)
 ```
 
 ## 🏗 Tech stack
