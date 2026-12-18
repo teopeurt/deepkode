@@ -1,4 +1,4 @@
-# [helmsman] Knowledge-distillation preset: tool-less, text-only session —— reads the input only and produces a structured knowledge-entry JSON.
+# [deepkode] Knowledge-distillation preset: tool-less, text-only session —— reads the input only and produces a structured knowledge-entry JSON.
 # Used for distillation after a task is Done (separate session, zero pollution of the main conversation). Never given tools, so the distillation session cannot modify the workspace.
 - id: persona
   name: '@deepseek-ai/dsh-persona'

@@ -6,7 +6,7 @@ Run this in an environment with a real model key. Record results in `docs/specs/
 - DeepCode 2.3.1 (`uv tool install --python 3.12 deepcode-hku`), a throwaway `DEEPCODE_HOME`, never your real `~/.deepcode`.
 - A model connection with a real key (`deepcode provider set ...`). Anthropic, plus a Fable entry if your provider lists one (U5).
 - Bun, git, and ideally bubblewrap (`bwrap`). Temporal dev server is only needed from S2.
-- Stop Helmsman's engine (port 3081 clash).
+- Stop Deepkode's engine (port 3081 clash).
 - Code under test: `worker/` (`bun test` passes against the fake plane; `src/deepcode-plane.ts` has never run).
 
 ## Steps and what to record

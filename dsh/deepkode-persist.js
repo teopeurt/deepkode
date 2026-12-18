@@ -1,13 +1,14 @@
-// [helmsman] Persistence plugin: SQLite metadata (ported from v1 storage.ts) + projection rebuild at startup (ported from v1 recovery.ts).
+// [deepkode] Persistence plugin: SQLite metadata (ported from v1 storage.ts) + projection rebuild at startup (ported from v1 recovery.ts).
 // Responsibilities:
 //   1. Own the Storage (better-sqlite3): persist projects/cards/execution snapshots/settings/KB/metrics/approvals/profiles/policies
-//   2. At startup, replay the JSONL session logs (recoverStore) to rebuild the projection → inject it into helmsmanBoard
-//   3. Provide the helmsmanStorage service: lets helmsman-api/kb/approval and other plugins read/write persisted data
-// DB path: the HELMSMAN_DB env var or dsh/.helmsman.db (inside the engine process).
+//   2. At startup, replay the JSONL session logs (recoverStore) to rebuild the projection → inject it into deepkodeBoard
+//   3. Provide the deepkodeStorage service: lets deepkode-api/kb/approval and other plugins read/write persisted data
+// DB path: the DEEPKODE_DB env var or dsh/.deepkode.db (inside the engine process).
 import { readdirSync, openSync, readSync, closeSync, statSync } from 'node:fs'
 import { basename, resolve } from 'node:path'
 import { execSync } from 'node:child_process'
-import { Storage } from './helmsman-storage.js'
+import { Storage } from './deepkode-storage.js'
+import { isTaskWorktreePath } from './task-worktree-path.js'
 import {
   newProjection,
   newTaskState,
@@ -15,17 +16,17 @@ import {
   ensureCard,
   registerSession,
   foldSession,
-} from './helmsman-projection.js'
+} from './deepkode-projection.js'
 
-export const name = 'helmsman-persist'
-export const inject = ['sessions', 'helmsmanBoard']
+export const name = 'deepkode-persist'
+export const inject = ['sessions', 'deepkodeBoard']
 
 export function apply(ctx) {
-  const dbPath = process.env.HELMSMAN_DB ?? resolve(process.cwd(), '.helmsman.db')
-  const sessionsRoot = process.env.HELMSMAN_SESSIONS_ROOT ?? resolve(process.cwd(), '.sessions')
+  const dbPath = process.env.DEEPKODE_DB ?? resolve(process.cwd(), '.deepkode.db')
+  const sessionsRoot = process.env.DEEPKODE_SESSIONS_ROOT ?? resolve(process.cwd(), '.sessions')
   const storage = new Storage(dbPath)
-  const board = ctx.get('helmsmanBoard')
-  console.log(`[helmsman-persist] SQLite ready: ${dbPath}`)
+  const board = ctx.get('deepkodeBoard')
+  console.log(`[deepkode-persist] SQLite ready: ${dbPath}`)
 
   // ---------- Rebuild the projection at startup (v1 recovery.ts semantics) ----------
   const proj = newProjection()
@@ -65,7 +66,7 @@ export function apply(ctx) {
     const result = recoverStore(sessionsRoot, proj, null, cardOfSession)
     restored = result.restored
   } catch (e) {
-    console.warn(`[helmsman-persist] startup replay failed (ignored, continuing):`, e?.message ?? e)
+    console.warn(`[deepkode-persist] startup replay failed (ignored, continuing):`, e?.message ?? e)
   }
 
   // Restore simple chats (matches v1 index.ts 275-290): sessions flagged in chat_sessions
@@ -126,15 +127,15 @@ export function apply(ctx) {
     }
     if (dstTask) Object.assign(dstTask, srcTask)
   }
-  console.log(`[helmsman-persist] projection rebuilt: ${Object.keys(proj.projects).length} projects, ${restored} sessions replayed`)
+  console.log(`[deepkode-persist] projection rebuilt: ${Object.keys(proj.projects).length} projects, ${restored} sessions replayed`)
 
-  // Provide the service: lets helmsman-api/kb/approval and other plugins read/write persisted data
-  ctx.provide('helmsmanStorage', {
+  // Provide the service: lets deepkode-api/kb/approval and other plugins read/write persisted data
+  ctx.provide('deepkodeStorage', {
     get storage() { return storage },
   })
 
   // Note: persisting metadata for new sessions is each business plugin's job (api upserts when creating projects/cards; board upserts execution snapshots after folding)
-  console.log('[helmsman-persist] persistence service provided: helmsmanStorage')
+  console.log('[deepkode-persist] persistence service provided: deepkodeStorage')
 }
 
 // ---------- Migration of recoverStore from v1 recovery.ts (TS→JS) ----------
@@ -309,9 +310,5 @@ function repoRootFromCwd(cwd) {
   }
 }
 
-/** Worktree path detection (under .helmsman/worktrees/). */
-function isTaskWorktreePath(p) {
-  return typeof p === 'string' && p.includes('.helmsman') && p.includes('worktrees')
-}
 
 export default { name, inject, apply }

@@ -1,9 +1,9 @@
-// [helmsman] Command-level allowlist guard (P1) —— a tools/pre-execute listener plugin.
+// [deepkode] Command-level allowlist guard (P1) —— a tools/pre-execute listener plugin.
 // Mounted inside the guard preset (agent scope): every agent tool call passes through here before dispatch.
 // Responsibilities: identify dangerous bash commands + let allowlisted ones through + send dangerous commands for human approval (ask).
 // Approval seam: return { kind: 'ask', reason } → dsh-tools serviceAsk → ctx.approval.request
-//   → dsh-acp bridge → ACP requestPermission → Helmsman approval queue (Waiting{permission}).
-// Note: this plugin persists no memory (each agent session is independent); "idempotent rejection / remember" is handled by policy capture on the Helmsman side.
+//   → dsh-acp bridge → ACP requestPermission → Deepkode approval queue (Waiting{permission}).
+// Note: this plugin persists no memory (each agent session is independent); "idempotent rejection / remember" is handled by policy capture on the Deepkode side.
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
@@ -68,7 +68,7 @@ export function matchDanger(command) {
 }
 
 /** Cordis plugin name. */
-export const name = 'helmsman-command-guard'
+export const name = 'deepkode-command-guard'
 /** No services to inject: pre-execute is a scoped waterfall event, ctx.on is enough to listen. */
 export const inject = []
 
@@ -80,7 +80,7 @@ export function apply(ctx) {
     const command = exec.arguments?.command
     const hit = matchDanger(command)
     if (hit === null) return next()
-    // Dangerous command → send for human approval. reason is delivered verbatim to the answerer (shown on the Helmsman approval card).
+    // Dangerous command → send for human approval. reason is delivered verbatim to the answerer (shown on the Deepkode approval card).
     return {
       kind: 'ask',
       reason: `Command-level allowlist: detected "${hit.label}" (risk ${hit.risk}). Command: ${String(command).slice(0, 200)}`,

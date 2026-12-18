@@ -3,7 +3,7 @@
  * 1px line separators; no heavy shadows (hover 0 2px 10px subtle shadow); status colors are semantic pastels only.
  *
  * ★ Skinning discipline (recorded constraint, see docs-archive/skin-system-v1.md):
- *   Helmsman will support "skins" in the future (skin = token overrides + CSS injection). Therefore:
+ *   Deepkode will support "skins" in the future (skin = token overrides + CSS injection). Therefore:
  *   1) all visual properties go through CSS variables (--canvas/--text/--r-* / --sp-* etc.); hard-coded color values (#fff/rgba) are forbidden;
  *   2) layout sizes (width/height/spacing) prefer variables or relative units so skins can override them;
  *   3) component styles are concentrated in identifiable blocks of base.css, not scattered across JSX/inline styles;
@@ -1325,7 +1325,7 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
 .suspend-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text2); }
 
 /* ---------- Beautiful UI primitives port (approval card / collapsible thinking / knowledge chunk cards) ----------
- * Source: beautifului.dev (MIT © Shane Levine) —— rewritten on Helmsman's 25 semantic tokens:
+ * Source: beautifului.dev (MIT © Shane Levine) —— rewritten on Deepkode's 25 semantic tokens:
  * no Tailwind, no new dependencies; radius/spacing/font sizes all use the existing scales (--r-* / --sp-* / --fs-*),
  * semantic colors only express status (bg-blue/bg-green/bg-yellow/bg-red). */
 

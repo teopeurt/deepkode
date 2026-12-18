@@ -1,4 +1,4 @@
-# Helmsman environment conventions for agents
+# Deepkode environment conventions for agents
 
 This repository's toolchain is managed by **Nix flake + direnv (nix-direnv)**, not nvm / Homebrew / a global Node.
 

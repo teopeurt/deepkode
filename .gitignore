@@ -12,16 +12,24 @@ dsh/rc3/.state/
 dsh/rc3/.runtime-*/
 
 # task-level worktrees (execution isolation areas)
-.helmsman/
+.deepkode/
 
 # product data
+deepkode.db
+deepkode.db-shm
+deepkode.db-wal
+dsh/.deepkode.db*
+
+# owner credential hash (auth-setup.mjs)
+.deepkode-auth.json
+
+# Protect historical state during upgrades; never stage these files.
+.helmsman/
+.helmsman-auth.json
 helmsman.db
 helmsman.db-shm
 helmsman.db-wal
 dsh/.helmsman.db*
-
-# owner credential hash (auth-setup.mjs)
-.helmsman-auth.json
 
 # tools
 .direnv/

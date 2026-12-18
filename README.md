@@ -57,7 +57,7 @@ The default launcher runs [DeepSeek Harness](https://github.com/deepseek-ai/deep
 ```bash
 direnv exec . bash -c 'cd web && pnpm install --frozen-lockfile && pnpm exec vite build'
 (cd dsh/rc3 && nix develop path:. --command pnpm install --frozen-lockfile --ignore-scripts)
-HELMSMAN_AUTH_FILE="$PWD/dsh/rc3/.state/.helmsman-auth.json" \
+DEEPKODE_AUTH_FILE="$PWD/dsh/rc3/.state/.deepkode-auth.json" \
   nix develop path:./dsh/rc3 --command node dsh/auth-setup.mjs
 nix develop path:./dsh/rc3 --command node dsh/launcher.mjs
 ```

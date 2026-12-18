@@ -1,6 +1,6 @@
-// [helmsman] B1 business API plugin: projects/cards/chats routes (reads the helmsmanBoard projection).
+// [deepkode] B1 business API plugin: projects/cards/chats routes (reads the deepkodeBoard projection).
 // Compatible with the v1 server-ts frontend contract (web/src/api/client.ts + store/projection.ts).
-// Data source: helmsmanBoard projection (folded live from session/event); no separate persistence (in-memory during B1).
+// Data source: deepkodeBoard projection (folded live from session/event); no separate persistence (in-memory during B1).
 // Endpoints:
 //   GET  /api/projects                 → [{id,name,path,card_count,counts}]
 //   POST /api/projects                 {name,path} → {id}
@@ -16,7 +16,6 @@ import { readdirSync, statSync, readFileSync, realpathSync } from 'node:fs'
 import { join, dirname, resolve, basename, sep, delimiter } from 'node:path'
 import { homedir } from 'node:os'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { parseSelection } from './model-routes.js'
 
 // ---------- Execution-economics pricing (D3-7: server-ts/pricing.ts ported as-is + weekday fix) ----------
 // DeepSeek V4 peak/off-peak pricing: peak = Beijing time Mon–Fri 9:00–12:00 ∪ 14:00–18:00,
@@ -52,19 +51,19 @@ function estCostFrom(usage, price) {
   )
 }
 
-export const name = 'helmsman-api'
-export const inject = ['webServer', 'helmsmanBoard', 'helmsmanTasks', 'helmsmanStorage', 'sessionTitle', 'sessions', 'agents']
+export const name = 'deepkode-api'
+export const inject = ['webServer', 'deepkodeBoard', 'deepkodeTasks', 'deepkodeStorage', 'sessionTitle', 'sessions', 'agents']
 
 export function apply(ctx) {
   const { webServer } = ctx
-  const board = ctx.get('helmsmanBoard')
-  const tasks = ctx.get('helmsmanTasks')
-  const storage = ctx.get('helmsmanStorage')?.storage
+  const board = ctx.get('deepkodeBoard')
+  const tasks = ctx.get('deepkodeTasks')
+  const storage = ctx.get('deepkodeStorage')?.storage
   // ---------- filesystem confinement ----------
-  // Directory browsing / project registration / task cwd are confined to HELMSMAN_FS_ROOTS (path-delimiter separated,
+  // Directory browsing / project registration / task cwd are confined to DEEPKODE_FS_ROOTS (path-delimiter separated,
   // default: the user's home directory). Symlinks are resolved first, so a link can't lead out of a root.
   const realOf = (p) => { try { return realpathSync(p) } catch { return resolve(p) } }
-  const fsRoots = () => (process.env.HELMSMAN_FS_ROOTS ? process.env.HELMSMAN_FS_ROOTS.split(delimiter).filter(Boolean) : [homedir()]).map(realOf)
+  const fsRoots = () => (process.env.DEEPKODE_FS_ROOTS ? process.env.DEEPKODE_FS_ROOTS.split(delimiter).filter(Boolean) : [homedir()]).map(realOf)
   const within = (p, root) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep)
   const inFsRoots = (p) => { const r = realOf(p); return fsRoots().some((root) => within(r, root)) }
   const isDir = (p) => { try { return statSync(p).isDirectory() } catch { return false } }
@@ -135,7 +134,7 @@ export function apply(ctx) {
             const pathNorm = String(body.path).trim().replace(/\/+$/, '')
             const name = String(body.name).trim()
             if (!isDir(pathNorm)) return json(res, 400, { error: 'path is not an existing directory' })
-            if (!inFsRoots(pathNorm)) return json(res, 403, { error: 'path is outside the allowed roots (HELMSMAN_FS_ROOTS)' })
+            if (!inFsRoots(pathNorm)) return json(res, 403, { error: 'path is outside the allowed roots (DEEPKODE_FS_ROOTS)' })
             // Removal is recoverable: re-importing the same directory → unarchive + reuse the original id (v1 semantics)
             const archived = storage ? storage.findArchivedProject(pathNorm) : undefined
             let isRestored = false
@@ -146,7 +145,7 @@ export function apply(ctx) {
             const pid = archived?.id ?? body.id ?? `p-${Date.now().toString(36)}`
             board.ensureProject(pid, name, pathNorm)
             if (storage) storage.upsertProject(pid, name, pathNorm, '{}')
-            console.log(`[helmsman-api] project ${pid} ${isRestored ? 'restored (archive)' : 'created'} name=${name} path=${pathNorm}`)
+            console.log(`[deepkode-api] project ${pid} ${isRestored ? 'restored (archive)' : 'created'} name=${name} path=${pathNorm}`)
             json(res, 201, { id: pid, name, path: pathNorm, restored: isRestored })
           } catch (e) {
             json(res, 500, { error: e?.message ?? String(e) })
@@ -185,7 +184,7 @@ export function apply(ctx) {
               storage.archiveProject(pid)
             }
           }
-          console.log(`[helmsman-api] project ${pid} removed (${mode}) path=${p.path}`)
+          console.log(`[deepkode-api] project ${pid} removed (${mode}) path=${p.path}`)
           return json(res, 200, { ok: true, mode, sessions: 0 })
         } catch (e) {
           return json(res, 500, { error: e?.message ?? String(e) })
@@ -284,24 +283,17 @@ export function apply(ctx) {
       if (chats && req.method === 'POST') {
         const p = getProject(decodeURIComponent(chats[1]))
         if (!p) return json(res, 404, { error: 'project not found' })
-        let body
-        try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid request' }) }
-        if (!body || typeof body !== 'object' || Array.isArray(body)) return json(res, 400, { error: 'invalid request' })
-        const modelSelection = body.modelSelection === undefined ? undefined : parseSelection(body.modelSelection)
-        if (modelSelection === null) return json(res, 400, { error: 'invalid model selection' })
         try {
           // Simple chat: create an agent with no initial instruction (sendBrief=false, wait for the user's first input)
           const { sid } = await tasks.createTask({
             cwd: p.path,
             brief: undefined,
             sendBrief: false,
-            modelSelection,
             project_id: p.id,
             card_id: undefined,
           })
           return json(res, 201, { session_id: sid })
         } catch (e) {
-          if (e?.code === 'MODEL_NOT_CONFIGURED') return json(res, 400, { error: 'model is not configured' })
           return json(res, 500, { error: e?.message ?? String(e) })
         }
       }
@@ -346,20 +338,6 @@ export function apply(ctx) {
         let body
         try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid body' }) }
         return json(res, ...checkoutBranch(p.path, body?.branch))
-      }
-      const projectModel = pathname.match(/^\/api\/projects\/([^/]+)\/default-model$/)
-      if (projectModel) {
-        const pid = decodeURIComponent(projectModel[1])
-        if (!getProject(pid)) return json(res, 404, { error: 'project not found' })
-        const snapshot = () => ({ selected: tasks.readProjectModel(pid) })
-        if (req.method === 'GET') return json(res, 200, snapshot())
-        if (req.method !== 'PUT') return json(res, 405, { error: 'method not allowed' })
-        let body
-        try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid request' }) }
-        const route = parseSelection(body?.selected)
-        if (!route && body?.selected !== null) return json(res, 400, { error: 'invalid model selection' })
-        if (!await tasks.saveProjectModel(pid, route)) return json(res, 400, { error: 'model is not configured' })
-        return json(res, 200, snapshot())
       }
       // GET/PUT /api/projects/:pid/settings —— project settings (retrieval threshold / brief entry count; migrated from v1, persisted in SQLite)
       const settingsM = pathname.match(/^\/api\/projects\/([^/]+)\/settings$/)
@@ -525,7 +503,7 @@ export function apply(ctx) {
     },
   })
 
-  // /api/tasks* —— unified routes (call the helmsmanTasks service)
+  // /api/tasks* —— unified routes (call the deepkodeTasks service)
   webServer.register({
     kind: 'prefix',
     path: '/api/tasks',
@@ -567,7 +545,7 @@ export function apply(ctx) {
         const t = getTask(decodeURIComponent(detail[1]))
         if (t) return json(res, 200, t)
         // Session not in the projection (unregistered / after restart) → fall back to querying the live agent
-        const live = await tasks.getTaskStatus(decodeURIComponent(detail[1]))
+        const live = tasks.getTaskStatus(decodeURIComponent(detail[1]))
         if (live.status !== 'unknown') return json(res, 200, live)
         return json(res, 404, { error: 'task not found' })
       }
@@ -908,7 +886,7 @@ export function apply(ctx) {
       if (pathname === '/api/fs/list' && req.method === 'GET') {
         const home = homedir()
         const canon = resolve(url.searchParams.get('path') || fsRoots()[0] || home)
-        if (!inFsRoots(canon)) return json(res, 403, { error: 'path is outside the allowed roots (HELMSMAN_FS_ROOTS)' })
+        if (!inFsRoots(canon)) return json(res, 403, { error: 'path is outside the allowed roots (DEEPKODE_FS_ROOTS)' })
         const entries = []
         let dirEntries = []
         try {
@@ -958,7 +936,7 @@ export function apply(ctx) {
     },
   })
 
-  console.log('[helmsman-api] business API registered: /api/projects* /api/cards* /api/tasks* /api/chats* /api/fs* /api/files*')
+  console.log('[deepkode-api] business API registered: /api/projects* /api/cards* /api/tasks* /api/chats* /api/fs* /api/files*')
 }
 
 // ---------- Workspace file tree (migrated from v1 listFileTree) ----------
@@ -1038,10 +1016,10 @@ function repoStatus(workspace) {
     const code = y !== ' ' ? y : x
     return { code, staged: x !== ' ' && x !== '?', path }
   })
-  // Branch list (filter out task-isolation worktree branches —— helmsman/card-… internal noise)
+  // Branch list (filter out task-isolation worktree branches —— deepkode/card-… internal noise)
   const branches = git(['branch', '--format=%(refname:short)'])
     .split('\n').filter(Boolean)
-    .filter((name) => !name.startsWith('helmsman/card-'))
+    .filter((name) => !name.startsWith('deepkode/card-'))
     .map((name) => ({ name, current: name === branch }))
   // Commit history (latest 6: hash / relative time / subject)
   const history = git(['log', '-6', '--format=%h%x09%ar%x09%s'])
@@ -1056,12 +1034,12 @@ function repoStatus(workspace) {
   return { branch, dirty: status.length, staged, untracked, conflicted, ahead, behind, lastCommit, changes, branches, history }
 }
 
-/** Switch to an existing local branch. Returns [httpStatus, body]. Refuses unknown branches and internal helmsman/card-* ones. */
+/** Switch to an existing local branch. Returns [httpStatus, body]. Refuses unknown branches and internal deepkode/card-* ones. */
 function checkoutBranch(workspace, branch) {
   if (typeof branch !== 'string' || !branch.trim()) return [400, { error: 'branch required' }]
   const run = (args) => execFileSync('git', args, { cwd: workspace, encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   try { run(['rev-parse', '--is-inside-work-tree']) } catch { return [400, { error: 'not a git repo' }] }
-  if (branch.startsWith('helmsman/card-')) return [403, { error: 'internal task branch' }]
+  if (branch.startsWith('deepkode/card-')) return [403, { error: 'internal task branch' }]
   try { run(['check-ref-format', '--branch', branch]); run(['show-ref', '--verify', '--quiet', 'refs/heads/' + branch]) }
   catch { return [404, { error: `branch '${branch}' does not exist` }] }
   try {

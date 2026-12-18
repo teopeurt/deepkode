@@ -1,7 +1,7 @@
 // Responsibility: session auth client —— status / login / logout against /api/auth/*, plus a global fetch guard:
 // any 401 from the API (except the auth endpoints themselves) fires UNAUTH_EVENT so the app returns to the login screen.
 // The session lives in an HttpOnly cookie, so no call site needs to attach credentials (same-origin fetch sends it).
-export const UNAUTH_EVENT = 'helmsman:unauth';
+export const UNAUTH_EVENT = 'deepkode:unauth';
 
 export async function fetchAuthStatus(): Promise<boolean> {
   try {

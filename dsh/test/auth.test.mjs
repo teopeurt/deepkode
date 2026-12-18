@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import http from 'node:http'
-import { writeCredential } from '../helmsman-auth.js'
+import { writeCredential } from '../deepkode-auth.js'
 
 const DSH = join(dirname(fileURLToPath(import.meta.url)), '..')
 const PASSWORD = 'correct horse battery staple'
@@ -23,9 +23,9 @@ async function boot(port, extraEnv = {}, file = authFile) {
   const child = spawn('node', ['launcher.mjs', 'cordis.yml'], {
     cwd: DSH,
     env: {
-      ...process.env, HELMSMAN_PORT: String(port), HELMSMAN_DB: join(tmp, `db-${port}.sqlite`),
-      HELMSMAN_SESSIONS_ROOT: join(tmp, `sessions-${port}`), HELMSMAN_AUTH_FILE: file, HELMSMAN_FS_ROOTS: roots,
-      HELMSMAN_WEB_DIST: join(tmp, 'nodist'), ...extraEnv,
+      ...process.env, DEEPKODE_PORT: String(port), DEEPKODE_DB: join(tmp, `db-${port}.sqlite`),
+      DEEPKODE_SESSIONS_ROOT: join(tmp, `sessions-${port}`), DEEPKODE_AUTH_FILE: file, DEEPKODE_FS_ROOTS: roots,
+      DEEPKODE_WEB_DIST: join(tmp, 'nodist'), ...extraEnv,
     },
     stdio: ['pipe', 'pipe', 'pipe'], // open stdin: the launcher exits on stdin EOF
   })
@@ -80,7 +80,7 @@ test('fails closed: engine refuses to start without a credential', async () => {
 })
 
 test('every registered route returns 401 without a session', async () => {
-  const src = ['api', 'approval', 'board', 'kb', 'worktree'].map((n) => readFileSync(join(DSH, `helmsman-${n}.js`), 'utf8')).join('\n')
+  const src = ['api', 'approval', 'board', 'kb', 'worktree'].map((n) => readFileSync(join(DSH, `deepkode-${n}.js`), 'utf8')).join('\n')
   const routes = new Map([...src.matchAll(/kind:\s*'(exact|prefix)',\s*path:\s*'(\/api\/[^']*)'/g)].map((m) => [m[2], m[1]]))
   const publicPaths = new Set(['/api/auth/status', '/api/auth/login', '/api/auth/logout'])
   assert.ok(routes.size >= 19, `expected to discover the route table, found ${routes.size}`)
@@ -117,7 +117,7 @@ test('session works for API and WS; tampered cookie does not', async () => {
   assert.equal((await (await call(main, '/api/auth/status', { cookie })).json()).authenticated, true)
   assert.equal(await wsUpgrade(main, { cookie }), 101)
   assert.equal((await call(main, '/api/projects', { cookie: cookie.slice(0, -2) + 'xx' })).status, 401)
-  assert.equal((await call(main, '/api/projects', { cookie: 'hm_session=' })).status, 401)
+  assert.equal((await call(main, '/api/projects', { cookie: 'deepkode_session=' })).status, 401)
 })
 
 test('CSRF: cross-origin writes and cross-site WebSockets are refused even with a valid cookie', async () => {
@@ -173,16 +173,16 @@ test('logout revokes the session and closes its SSE stream; "all" revokes other 
 })
 
 test('sessions expire (idle timeout) and expiry closes streams', async () => {
-  const s = await boot(3992, { HELMSMAN_SESSION_IDLE_MS: '1500' })
+  const s = await boot(3992, { DEEPKODE_SESSION_IDLE_MS: '1500' })
   const { cookie } = await login(s)
   assert.equal((await call(s, '/api/projects', { cookie })).status, 200)
   await new Promise((r) => setTimeout(r, 2600))
   assert.equal((await call(s, '/api/projects', { cookie })).status, 401)
 })
 
-test('HELMSMAN_PASSWORD bootstraps a missing credential (mode 600) and is never logged', async () => {
+test('DEEPKODE_PASSWORD bootstraps a missing credential (mode 600) and is never logged', async () => {
   const f = join(tmp, 'boot-auth.json')
-  const s = await boot(3994, { HELMSMAN_PASSWORD: 'bootstrap password 123' }, f)
+  const s = await boot(3994, { DEEPKODE_PASSWORD: 'bootstrap password 123' }, f)
   assert.equal(statSync(f).mode & 0o777, 0o600)
   assert.equal((await login(s, 'bootstrap password 123')).res.status, 200)
   assert.ok(!s.log().includes('bootstrap password 123'))

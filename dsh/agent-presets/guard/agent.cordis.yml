@@ -1,4 +1,4 @@
-# [helmsman] Command-guard preset: mounts the command-level allowlist plugin (intercepts tools/pre-execute).
+# [deepkode] Command-guard preset: mounts the command-level allowlist plugin (intercepts tools/pre-execute).
 # The relative-path plugin (./guard-plugin.js) travels with the preset directory; dangerous command → ask → approval seam.
 - id: guard
   name: ./guard-plugin.js

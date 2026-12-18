@@ -63,11 +63,11 @@ Can start now, in parallel, against the fake plane and mock model: WP-B, WP-C, W
 - Acceptance: both types classify and route correctly on the sample; every wrong or low-confidence case reaches a human; a two-repo task gets per-repo worktrees.
 
 ### WP-E: memory service (can start now; S6)
-- Inputs: Spec C §9b, D7, Helmsman's KB design in `docs/ARCHITECTURE.md`.
+- Inputs: Spec C §9b, D7, Deepkode's KB design in `docs/ARCHITECTURE.md`.
 - Deliverables: a `Memory` interface with an in-process implementation; capture after review with a specificity bar; trust levels; retrieval at triage and plan; snapshot id recorded on the task; poisoning test set; embedding comparison for U10 on measured retrieval.
 - Acceptance: a repeated issue is recognised; untrusted-origin notes never reach the stable prefix or an auto-gate.
 
-### WP-H: retire Helmsman (last; Spec C §11)
+### WP-H: retire Deepkode (last; Spec C §11)
 - Deliverable: a migration note and removal PR plan for `dsh/` engine plugins and the web UI decision (D5: Temporal UI plus DeepCode Web now).
 - Acceptance: nothing in the new path depends on port 3081 conflict or on dsh plugins. Do not delete anything without explicit approval.
 

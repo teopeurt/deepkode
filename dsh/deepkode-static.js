@@ -1,10 +1,10 @@
-// [helmsman] Static SPA host: serves the built web/dist from the engine (same origin as /api, so session cookies work without a
+// [deepkode] Static SPA host: serves the built web/dist from the engine (same origin as /api, so session cookies work without a
 // dev proxy). Takes the webserver's single fallback seat; unmatched /api/* is a JSON 404, never the SPA shell.
-// The files are public by design — the gate in helmsman-auth.js protects /api. Skipped when web/dist does not exist (dev uses Vite).
+// The files are public by design — the gate in deepkode-auth.js protects /api. Skipped when web/dist does not exist (dev uses Vite).
 import { existsSync, realpathSync, statSync, createReadStream } from 'node:fs'
 import { extname, resolve, sep } from 'node:path'
 
-export const name = 'helmsman-static'
+export const name = 'deepkode-static'
 export const inject = ['webServer']
 
 const TYPES = {
@@ -16,9 +16,9 @@ const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inl
 
 export function apply(ctx) {
   const { webServer } = ctx
-  const dist = resolve(process.env.HELMSMAN_WEB_DIST ?? resolve(import.meta.dirname, '../web/dist'))
+  const dist = resolve(process.env.DEEPKODE_WEB_DIST ?? resolve(import.meta.dirname, '../web/dist'))
   if (!existsSync(resolve(dist, 'index.html'))) {
-    console.log(`[helmsman-static] ${dist} not built (run \`pnpm build\` in web/) — static hosting skipped`)
+    console.log(`[deepkode-static] ${dist} not built (run \`pnpm build\` in web/) — static hosting skipped`)
     return
   }
   const root = realpathSync(dist)
@@ -53,7 +53,7 @@ export function apply(ctx) {
     if (req.method === 'HEAD') return res.end()
     createReadStream(file).pipe(res)
   })
-  console.log(`[helmsman-static] serving ${root}`)
+  console.log(`[deepkode-static] serving ${root}`)
 }
 
 export default { name, inject, apply }

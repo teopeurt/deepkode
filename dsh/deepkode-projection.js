@@ -1,4 +1,4 @@
-// [helmsman] Event stream → board-state projection (ported as-is from server-ts/src/projection.ts, TS→JS).
+// [deepkode] Event stream → board-state projection (ported as-is from server-ts/src/projection.ts, TS→JS).
 // fold is a pure incremental function: the board plugin calls it once per session/event, updating state in place.
 // Replayable: replaying the same log twice yields the same result (determinism, crash recovery, tests).
 // M2.3 (O1=B): two layers, card/executions —— card = asset (requirement/defect/task + milestone),
@@ -25,7 +25,7 @@ const KNOWN_FAILURE_CODES = new Set([
 ])
 // Internal per-task provider hint: a symbol key is copied by Object.assign during startup replay merge,
 // yet JSON serialization (REST responses) ignores it, so raw provider identifiers never leave the server.
-const PROVIDER_HINT = Symbol('helmsman.provider')
+const PROVIDER_HINT = Symbol('deepkode.provider')
 
 function ensureDiagnostics(t) {
   if (!t.diagnostics || !Array.isArray(t.diagnostics.entries)) {

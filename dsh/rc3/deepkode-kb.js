@@ -1,4 +1,4 @@
-// [helmsman] D3-4 knowledge-base plugin (internalized into the engine).
+// [deepkode] D3-4 knowledge-base plugin (internalized into the engine).
 // Migration points:
 //   - retrieveHybrid / makeNote / buildDistillPrompt / parseDistillJson: pure functions ported as-is
 //   - distillWithAgent: ACP session (sessionNew+prompt+polling the JSONL) → driven directly by in-engine agents
@@ -10,10 +10,10 @@
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
-import { embedTexts, embedNotes, cosine } from './helmsman-embedding.js'
+import { embedTexts, embedNotes, cosine } from './deepkode-embedding.js'
 
-export const name = 'helmsman-kb'
-export const inject = ['webServer', 'agents', 'sessions', 'helmsmanStorage', 'helmsmanBoard']
+export const name = 'deepkode-kb'
+export const inject = ['webServer', 'agents', 'sessions', 'deepkodeStorage', 'deepkodeBoard']
 
 // ---------- Pure functions: ported as-is from server-ts/kb.ts + distill.ts (only the node:fs/ACP dependencies removed) ----------
 
@@ -307,7 +307,7 @@ async function distillWithEngine(ctx, input, timeoutMs = 120000) {
           const deny = v?.restrictableNames?.size ? [...v.restrictableNames] : ['bash', 'read', 'write', 'edit', 'subagent', 'workflow', 'todo_write', 'skill', 'send_message']
           agentCtx.tools.restrict({ deny })
         } catch (e) {
-          console.warn('[helmsman-kb] failed to restrict distill tools (non-blocking):', e?.message ?? e)
+          console.warn('[deepkode-kb] failed to restrict distill tools (non-blocking):', e?.message ?? e)
         }
       },
     })
@@ -327,7 +327,7 @@ async function distillWithEngine(ctx, input, timeoutMs = 120000) {
     if (parsed == null || parsed.title === '') return null
     return parsed
   } catch (e) {
-    console.error('[helmsman-kb] distill failed (falling back to rule version):', e?.message ?? e)
+    console.error('[deepkode-kb] distill failed (falling back to rule version):', e?.message ?? e)
     return null
   } finally {
     if (dispose) await dispose().catch(() => undefined)
@@ -351,7 +351,7 @@ function extractLastAssistantText(events) {
 
 export function apply(ctx) {
   const { webServer } = ctx
-  const storage = ctx.get('helmsmanStorage')?.storage
+  const storage = ctx.get('deepkodeStorage')?.storage
   // Notes all go through SQLite (loaded via listNotes; with no project, fall back to the fixed default)
   const loadNotes = (project) => {
     if (!storage) return []
@@ -371,7 +371,7 @@ export function apply(ctx) {
 
   // ---------- Automatic capture (migrated from v1 distillOrFallback) ----------
   // Task turn/end and Done → take the task output from the projection → distill → store the note (rule version as fallback on failure)
-  const board = ctx.get('helmsmanBoard')
+  const board = ctx.get('deepkodeBoard')
   const autoSedimented = new Set() // (sid, turn) pairs already captured, to prevent duplicates
   if (board) {
     ctx.on('session/event', (session, event) => {
@@ -410,7 +410,7 @@ export function apply(ctx) {
               antiPatterns: result.antiPatterns ?? [], applicability: result.applicability ?? '',
               sourceKind: 'task', sourceRef: sid, trust: 'agent-generated',
             })
-            console.log(`[helmsman-kb] auto-captured "${result.title}" (task ${title.slice(0, 24)})`)
+            console.log(`[deepkode-kb] auto-captured "${result.title}" (task ${title.slice(0, 24)})`)
           } else {
             // Rule-version fallback: title + tail summary
             note = makeNote({
@@ -418,7 +418,7 @@ export function apply(ctx) {
               tags: [], keywords: [], summary: tail.slice(0, 120),
               sourceKind: 'task', sourceRef: sid, trust: 'agent-generated',
             })
-            console.log(`[helmsman-kb] rule-version capture "${title.slice(0, 24)}"`)
+            console.log(`[deepkode-kb] rule-version capture "${title.slice(0, 24)}"`)
           }
           // The same task session already has a note → upgrade it (version+1, keep id/createdAt/validFrom) instead of creating a new one
           const prev = storage
@@ -429,15 +429,15 @@ export function apply(ctx) {
             note.version = (prev.version ?? 1) + 1
             note.createdAt = prev.createdAt
             note.validFrom = prev.validFrom
-            console.log(`[helmsman-kb] same-task update "${note.title}" → v${note.version}`)
+            console.log(`[deepkode-kb] same-task update "${note.title}" → v${note.version}`)
           }
           if (storage) storage.upsertNote(note)
         } catch (e) {
-          console.error('[helmsman-kb] automatic capture failed:', e?.message ?? e)
+          console.error('[deepkode-kb] automatic capture failed:', e?.message ?? e)
         }
       })()
     })
-    console.log('[helmsman-kb] automatic capture enabled (task Done → distill → store)')
+    console.log('[deepkode-kb] automatic capture enabled (task Done → distill → store)')
   }
 
   // GET /api/kb/search?q=&project= —— hybrid retrieval (rules + semantic; falls back to rules automatically if embedding is unavailable)
@@ -455,7 +455,7 @@ export function apply(ctx) {
         // Return full notes + score (frontend table columns depend on tags/source/trust/validUntil)
         json(res, 200, hits.map((h) => ({ ...h.note, score: h.score })))
       } catch (e) {
-        console.warn('[helmsman-kb] hybrid retrieval failed (falling back to rules):', e?.message ?? e)
+        console.warn('[deepkode-kb] hybrid retrieval failed (falling back to rules):', e?.message ?? e)
         const hits = retrieve(pool, deriveQueries(q), { limit: 8 })
         json(res, 200, hits.map((h) => ({ ...h.note, score: h.score })))
       }
@@ -569,8 +569,8 @@ export function apply(ctx) {
     },
   })
 
-  // ---------- Internal service: helmsmanKb (for helmsman-tasks task-start assembly) ----------
-  ctx.provide('helmsmanKb', {
+  // ---------- Internal service: deepkodeKb (for deepkode-tasks task-start assembly) ----------
+  ctx.provide('deepkodeKb', {
     /** Task-start assembly: project notes + historical metrics → {prompt, kbHits}. */
     async assembleTaskPromptFull({ taskTitle, taskDescription, projectId, brief = true, internalize = false }) {
       const pool = loadNotes(projectId)
@@ -606,7 +606,7 @@ export function apply(ctx) {
     selectStableNotes,
   })
 
-  console.log('[helmsman-kb] knowledge-base routes registered: /api/kb/search /api/kb/notes /api/kb/distill; assembly service helmsmanKb provided')
+  console.log('[deepkode-kb] knowledge-base routes registered: /api/kb/search /api/kb/notes /api/kb/distill; assembly service deepkodeKb provided')
 }
 
 export default { name, inject, apply }

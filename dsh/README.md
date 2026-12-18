@@ -1,14 +1,16 @@
 # dsh engine composition
 
-helmsman's engine layer: a spawned dsh (Node) child process. Control goes over ACP (stdin/stdout); observation goes through the JSONL session logs (`.sessions/`).
+deepkode's engine layer: a spawned dsh (Node) child process. Control goes over ACP (stdin/stdout); observation goes through the JSONL session logs (`.sessions/`).
 
 ## Default engine (DSH 0.3.0-rc.3)
 
 Use the [root quickstart](../README.md) to install, build and launch. `node dsh/launcher.mjs` runs RC3; the former `cordis.yml` argument also selects RC3. The nested `rc3` package pins an independent toolchain and dependency graph so legacy diagnostics still work. RC3 shares the board, projection, storage and static hosting code with `dsh/`, and keeps runtime-specific auth, API, task orchestration and replay adapters in `rc3/`.
 
-RC3 defaults to `dsh/rc3/.state/` for the owner password hash, DSH home, database and JSONL sessions. Keep that state private. Override `HELMSMAN_AUTH_FILE`, `DSH_HOME`, `HELMSMAN_DB`, `HELMSMAN_SESSIONS_ROOT` and `HELMSMAN_FS_ROOTS` only with intentional server-owned paths. Do not point RC3 at a legacy session root; migration has not been verified. Legacy shell/file tools and agent presets are not mounted by RC3.
+RC3 defaults to `dsh/rc3/.state/` for the owner password hash, DSH home, database and JSONL sessions. Keep that state private. Override `DEEPKODE_AUTH_FILE`, `DSH_HOME`, `DEEPKODE_DB`, `DEEPKODE_SESSIONS_ROOT` and `DEEPKODE_FS_ROOTS` only with intentional server-owned paths. Do not point RC3 at a legacy session root; migration has not been verified. Legacy shell/file tools and agent presets are not mounted by RC3.
 
-**Settings → Model** accepts separate keys for DeepSeek, OpenAI and Anthropic and exposes their catalogs. A saved key is not a successful provider connection. Custom routes may still be configured by the operator with `HELMSMAN_PROVIDER_CONFIG`; browser-managed custom routes and more credential types are covered in the [provider integration design](../docs/specs/003-provider-integrations.md).
+Upgrading from the pre-rename RC3 build? Follow the [state and configuration mapping](../docs/specs/004-deepkode-rename.md#upgrading-an-existing-rc3-deployment) rather than starting with the new state defaults.
+
+**Settings → Model** accepts separate keys for DeepSeek, OpenAI and Anthropic and exposes their catalogs. A saved key is not a successful provider connection. Custom routes may still be configured by the operator with `DEEPKODE_PROVIDER_CONFIG`; browser-managed custom routes and more credential types are covered in the [provider integration design](../docs/specs/003-provider-integrations.md).
 
 ## Legacy composition (cordis.yml)
 
@@ -38,7 +40,7 @@ for n in sorted(set(names)):
                          cwd=D, capture_output=True, text=True).stdout.split()
     if out:
         deps[n] = f"file:{D}/{os.path.dirname(out[0])}"
-json.dump({"name":"helmsman-dsh","private":True,"type":"module","dependencies":deps},
+json.dump({"name":"deepkode-dsh","private":True,"type":"module","dependencies":deps},
           open('package.json','w'), indent=2, ensure_ascii=False)
 for n, spec in deps.items():
     t = os.path.normpath(os.path.join('node_modules', n))
@@ -54,21 +56,21 @@ ln -sfn ~/.dsh/source/current/node_modules/tsx node_modules/tsx
 
 The loader resolves bare plugin names via tsconfig `paths`, and tsx finds the tsconfig by **cwd** ——
 so you **must start from the dsh checkout root** (same as `pnpm dsh` running from source; the current default is
-`~/Code/github/opensource/test-kalifun`, overridable with `HELMSMAN_DSH_ROOT`).
+`~/Code/github/opensource/test-kalifun`, overridable with `DEEPKODE_DSH_ROOT`).
 Use absolute paths, and set persistence/workspace via environment variables (so nothing is written into the checkout):
 
 ```sh
 DSH_ROOT=~/Code/github/opensource/test-kalifun
 cd $DSH_ROOT
-mkdir -p $PWD/../helmsman-sessions   # sessions outside the repo? see below
+mkdir -p $PWD/../deepkode-sessions   # sessions outside the repo? see below
 
-HELMSMAN_SESSIONS_ROOT=~/.dsh/source/current/.sessions \
-HELMSMAN_WORKSPACE=~                       \
-node --import tsx/esm /path/to/helmsman/dsh/launcher.mjs /path/to/helmsman/dsh/cordis.yml
+DEEPKODE_SESSIONS_ROOT=~/.dsh/source/current/.sessions \
+DEEPKODE_WORKSPACE=~                       \
+node --import tsx/esm /path/to/deepkode/dsh/launcher.mjs /path/to/deepkode/dsh/cordis.yml
 # Keep it running: stdin/stdout is the ACP channel (the Rust product service spawns it, see crates/spawn)
 ```
 
-The Rust `spawn` module already implements this shape (cwd = install root + absolute paths + HELMSMAN_* environment variables).
+The Rust `spawn` module already implements this shape (cwd = install root + absolute paths + DEEPKODE_* environment variables).
 
 ## Caveats
 

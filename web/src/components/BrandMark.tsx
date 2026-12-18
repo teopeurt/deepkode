@@ -1,4 +1,4 @@
-// Responsibility: Helmsman brand mark (F2 spoke rhythm · mascot centered in the spoked wheel).
+// Responsibility: Deepkode brand mark (F2 spoke rhythm · mascot centered in the spoked wheel).
 // Inline SVG + currentColor: the color follows the parent element's CSS color (dark on light themes, light on dark themes automatically).
 import type { CSSProperties } from 'react';
 

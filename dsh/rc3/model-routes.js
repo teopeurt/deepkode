@@ -1,19 +1,19 @@
-// [helmsman] RC3 authenticated model-selection routes (trial).
+// [deepkode] RC3 authenticated model-selection routes (trial).
 //
 //   GET /api/models                         -> { models: [{ provider, model }] }
 //   GET /api/sessions/:sid/model            -> { selected: { provider, model } | null }
 //   PUT /api/sessions/:sid/model {provider,model} -> { selected: { provider, model } }
 //
-// Denial/auth is enforced by helmsman-auth's route gate. This plugin only answers
+// Denial/auth is enforced by deepkode-auth's route gate. This plugin only answers
 // for authenticated requests: it never returns credentials or provider endpoints,
 // only configured provider/model identifiers from the DSH LLM catalog.
 //
-// Session checks are confined to projected sessions (helmsmanBoard projection).
+// Session checks are confined to projected sessions (deepkodeBoard projection).
 // PUT only mutates a live agent; otherwise 409, never a silent switch report.
 import { SessionId } from '@deepseek-ai/dsh-session'
 
-export const name = 'helmsman-model-routes'
-export const inject = ['webServer', 'llm', 'agents', 'helmsmanBoard', 'helmsmanTasks', 'sessionData']
+export const name = 'deepkode-model-routes'
+export const inject = ['webServer', 'llm', 'agents', 'deepkodeBoard', 'deepkodeTasks', 'sessionData']
 
 const MAX_BODY = 4096
 const MAX_ID_LEN = 256
@@ -136,8 +136,8 @@ async function persistedSelection(ctx, sid) {
 
 export function apply(ctx) {
   const { webServer, llm, agents } = ctx
-  const board = ctx.get('helmsmanBoard')
-  const tasks = ctx.get('helmsmanTasks')
+  const board = ctx.get('deepkodeBoard')
+  const tasks = ctx.get('deepkodeTasks')
 
   // ---------- GET /api/models: configured DSH LLM routes/models only ----------
   webServer.register({
@@ -231,7 +231,7 @@ export function apply(ctx) {
     },
   })
 
-  console.log('[helmsman-model-routes] registered: GET /api/models, GET|PUT /api/sessions/:sid/model')
+  console.log('[deepkode-model-routes] registered: GET /api/models, GET|PUT /api/sessions/:sid/model')
 }
 
 export default { name, inject, apply }

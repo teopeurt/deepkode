@@ -1,4 +1,4 @@
-// [helmsman] D3-4 approval channel internalized into the engine: an engine-plugin answerer replaces patch 1 (the ACP requestPermission bridge).
+// [deepkode] D3-4 approval channel internalized into the engine: an engine-plugin answerer replaces patch 1 (the ACP requestPermission bridge).
 // How it works: ctx.approval.request → 'approval/request' waterfall (scope=agent).
 // This plugin acts as the answerer: enqueue the request → return a pending promise (waiting for the HTTP decision) → fulfil it with the outcome.
 // B1 extension: compatible with the frontend contract (/api/approvals?project=, decideApproval(id, outcome, comment, remember)).
@@ -10,16 +10,16 @@
 //   POST /api/approvals/:id/resume         → {ok:true}
 //   POST /api/projects/:pid/approvals/resume-all → {ok:true}
 // Timeout / process exit → fail-closed (returns 'unavailable', same semantics as the engine having no answerer).
-export const name = 'helmsman-approval'
-export const inject = ['webServer', 'approval', 'helmsmanStorage', 'helmsmanAcceptance']
+export const name = 'deepkode-approval'
+export const inject = ['webServer', 'approval', 'deepkodeStorage', 'deepkodeAcceptance']
 
 export function apply(ctx) {
   const { webServer } = ctx
-  const storage = ctx.get('helmsmanStorage')?.storage
-  const acceptance = ctx.get('helmsmanAcceptance')
+  const storage = ctx.get('deepkodeStorage')?.storage
+  const acceptance = ctx.get('deepkodeAcceptance')
   // Tasks suspended at the acceptance gate → card/title lookup (projection)
   const acceptanceLookup = (sid) => {
-    const board = ctx.get('helmsmanBoard')
+    const board = ctx.get('deepkodeBoard')
     const pid = board?.projection?.sessionProject?.[sid]
     if (!pid) return null
     const cardId = board?.projection?.sessionCard?.[sid]
@@ -47,7 +47,7 @@ export function apply(ctx) {
         resolve('unavailable')
       }, 300_000) // 5-minute timeout (more lenient than v1)
       pending.set(id, { req, resolve, timer, at, project_id })
-      console.log(`[helmsman-approval] pending ${id} tool=${req.toolName} reason=${req.reason ?? '-'}`)
+      console.log(`[deepkode-approval] pending ${id} tool=${req.toolName} reason=${req.reason ?? '-'}`)
     })
   })
 
@@ -162,13 +162,13 @@ export function apply(ctx) {
               if (mr && !mr.ok) {
                 // merge failed: don't swallow it —— roll back the decision? v1 semantics: 409 and keep it pending.
                 // Simplified: the decision is already persisted, but report the error explicitly so a human can deal with the worktree.
-                console.warn(`[helmsman-approval] acceptance ${id} approved but merge failed: ${mr.message}`)
+                console.warn(`[deepkode-approval] acceptance ${id} approved but merge failed: ${mr.message}`)
                 return json(200, { ok: true, decision: outcome, merge_error: mr.message })
               }
-              console.log(`[helmsman-approval] acceptance ${id} approved → merge`)
+              console.log(`[deepkode-approval] acceptance ${id} approved → merge`)
             } else {
               acceptance?.rejectClear(appr.execution_id)
-              console.log(`[helmsman-approval] acceptance ${id} rejected (worktree kept)`)
+              console.log(`[deepkode-approval] acceptance ${id} rejected (worktree kept)`)
             }
             return json(200, { ok: true, decision: outcome })
           }
@@ -191,7 +191,7 @@ export function apply(ctx) {
               entry.req.agent.followup?.({ role: 'user', content: [{ type: 'text', text: body.comment }], source: { kind: 'user' } })
             } catch { /* a failed delivery does not block the decision */ }
           }
-          console.log(`[helmsman-approval] decided ${id} → ${outcome}`)
+          console.log(`[deepkode-approval] decided ${id} → ${outcome}`)
           json(200, { ok: true, decision: outcome })
         } catch (e) {
           json(500, { error: e?.message ?? String(e) })
@@ -200,7 +200,7 @@ export function apply(ctx) {
     },
   })
 
-  // POST /api/projects/:pid/approvals/resume-all is handled by helmsman-api's /api/projects prefix route
+  // POST /api/projects/:pid/approvals/resume-all is handled by deepkode-api's /api/projects prefix route
   // (avoids cross-plugin prefix route conflicts). Note: B1 simplification —— no suspend/resume semantics, returns ok.
 
   // ---------- Policy capture (P1 O6: persisted in SQLite) ----------
@@ -239,7 +239,7 @@ export function apply(ctx) {
     },
   })
 
-  console.log('[helmsman-approval] approval answerer mounted, routes: /api/approvals* (frontend-contract compatible)')
+  console.log('[deepkode-approval] approval answerer mounted, routes: /api/approvals* (frontend-contract compatible)')
 }
 
 export default { name, inject, apply }

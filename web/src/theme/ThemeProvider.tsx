@@ -1,6 +1,6 @@
 // Responsibility: theme state (selection / atmosphere level, persisted in localStorage) + ThemeProvider —— injects all semantic tokens via the CSSOM.
 // Injection logic matches taskboard-v9 applyTheme: documentElement.style.setProperty key by key;
-// 'system' follows prefers-color-scheme (listens for changes); persistence keys match the prototype (helmsman-theme / helmsman-atmo).
+// 'system' follows prefers-color-scheme (listens for changes); persistence keys match the prototype (deepkode-theme / deepkode-atmo).
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { create } from 'zustand';
 import { TK_MAP, findTheme, SYSTEM_THEME_ID, type Theme } from './themes';
@@ -8,9 +8,9 @@ import { applySkin, clearSkin, getActiveSkin, loadActiveSkinId, setActiveSkin, t
 
 export type AtmoLevel = 'off' | 'soft' | 'on' | 'strong';
 
-const LS_THEME = 'helmsman-theme';
-const LS_ATMO = 'helmsman-atmo';
-const LS_RADIUS = 'helmsman-radius';
+const LS_THEME = 'deepkode-theme';
+const LS_ATMO = 'deepkode-atmo';
+const LS_RADIUS = 'deepkode-radius';
 
 function readLS(key: string, fallback: string): string {
   try {
@@ -106,8 +106,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   // External skin switching (ThemePicker calls setSkin, exposed by this component, after import/selection)
   useEffect(() => {
     const onStorage = () => setSkin(getActiveSkin());
-    window.addEventListener('helmsman-skin-changed', onStorage);
-    return () => window.removeEventListener('helmsman-skin-changed', onStorage);
+    window.addEventListener('deepkode-skin-changed', onStorage);
+    return () => window.removeEventListener('deepkode-skin-changed', onStorage);
   }, []);
 
   useEffect(() => {
@@ -131,8 +131,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }
 
-/** Activate/deactivate a skin (used by ThemePicker; fires helmsman-skin-changed so the Provider applies it). */
+/** Activate/deactivate a skin (used by ThemePicker; fires deepkode-skin-changed so the Provider applies it). */
 export function activateSkin(id: string | null): void {
   setActiveSkin(id);
-  window.dispatchEvent(new Event('helmsman-skin-changed'));
+  window.dispatchEvent(new Event('deepkode-skin-changed'));
 }

@@ -43,7 +43,7 @@ function LoginView({ onSuccess }: { onSuccess: () => void }) {
   return (
     <div className="login-wrap">
       <form className="login-card" onSubmit={(e) => void submit(e)}>
-        <h3>Helmsman</h3>
+        <h3>Deepkode</h3>
         <div className="field">
           <label htmlFor="hm-password">Password</label>
           <input

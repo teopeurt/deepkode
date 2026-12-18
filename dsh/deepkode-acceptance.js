@@ -1,4 +1,4 @@
-// [helmsman] D3-6 acceptance gate (migration of the engine evidence/verify modules).
+// [deepkode] D3-6 acceptance gate (migration of the engine evidence/verify modules).
 // Task Done and the card has acceptance criteria → run the acceptance command + take a git snapshot of the workspace,
 // producing AcceptanceEvidence so a human can see "what changed" before deciding to merge or send it back.
 //   - Project default profile.setting === 'delivery' and approval !== 'yolo' → suspend with an acceptance approval
@@ -6,8 +6,8 @@
 // Migrated from: server-ts/src/evidence.ts + verify.ts (plain Node functions, no ACP dependency).
 import { exec, execFileSync } from 'node:child_process'
 
-export const name = 'helmsman-acceptance'
-export const inject = ['agents', 'sessions', 'helmsmanBoard', 'helmsmanStorage', 'helmsmanWorktree', 'webServer']
+export const name = 'deepkode-acceptance'
+export const inject = ['agents', 'sessions', 'deepkodeBoard', 'deepkodeStorage', 'deepkodeWorktree', 'webServer']
 
 // ---------- Pure functions: ported as-is from server-ts/evidence.ts + verify.ts ----------
 
@@ -78,9 +78,9 @@ function runAcceptance(cwd, command, timeoutMs = 60000) {
 // ---------- Plugin body ----------
 
 export function apply(ctx) {
-  const board = ctx.get('helmsmanBoard')
-  const storage = ctx.get('helmsmanStorage')?.storage
-  const worktree = ctx.get('helmsmanWorktree')
+  const board = ctx.get('deepkodeBoard')
+  const storage = ctx.get('deepkodeStorage')?.storage
+  const worktree = ctx.get('deepkodeWorktree')
   const gated = new Set() // (sid, turn) pairs that already went through the acceptance gate, to prevent duplicates
 
   /** Get the task's execution state from the projection. */
@@ -120,17 +120,17 @@ export function apply(ctx) {
           payload: evidence, reason, outcome: null, comment: null, created_at: Date.now(),
         })
       }
-      console.log(`[helmsman-acceptance] acceptance suspended ${sid} criteria=${criteria ? 'yes' : 'no'} verify=${verify?.verified ?? 'n/a'} files=${evidence.diff.files.length}`)
+      console.log(`[deepkode-acceptance] acceptance suspended ${sid} criteria=${criteria ? 'yes' : 'no'} verify=${verify?.verified ?? 'n/a'} files=${evidence.diff.files.length}`)
       return { gated: true, reason }
     }
     // Not delivery / yolo: merge straight back into the main workspace
     if (t.worktree && worktree) {
-      const mr = worktree.merge({ repo: proj.path, worktree: t.worktree, message: `helmsman: ${card.title}` })
+      const mr = worktree.merge({ repo: proj.path, worktree: t.worktree, message: `deepkode: ${card.title}` })
       if (mr.ok) {
         t.worktree = null
-        console.log(`[helmsman-acceptance] auto-merged ${sid} (not a delivery setting)`)
+        console.log(`[deepkode-acceptance] auto-merged ${sid} (not a delivery setting)`)
       } else {
-        console.warn(`[helmsman-acceptance] merge failed ${sid}: ${mr.message}`)
+        console.warn(`[deepkode-acceptance] merge failed ${sid}: ${mr.message}`)
       }
     }
     return { gated: false }
@@ -149,11 +149,11 @@ export function apply(ctx) {
     const texts = (found.t.activities ?? []).filter((a) => 'Text' in a)
     if (texts.length === 0) return
     gated.add(key)
-    void runGate(sid).catch((e) => console.error('[helmsman-acceptance] acceptance gate failed:', e?.message ?? e))
+    void runGate(sid).catch((e) => console.error('[deepkode-acceptance] acceptance gate failed:', e?.message ?? e))
   })
 
-  // Decision: POST /api/approvals/:id is handled by helmsman-approval; this provides the merge service it calls
-  ctx.provide('helmsmanAcceptance', {
+  // Decision: POST /api/approvals/:id is handled by deepkode-approval; this provides the merge service it calls
+  ctx.provide('deepkodeAcceptance', {
     /** Approve → merge the worktree (called by the approval plugin when deciding). */
     approveMerge(sid) {
       const found = getExecution(sid)
@@ -161,7 +161,7 @@ export function apply(ctx) {
       const mr = worktree.merge({
         repo: found.proj.path,
         worktree: found.t.worktree,
-        message: `helmsman: ${found.card?.title ?? sid}`,
+        message: `deepkode: ${found.card?.title ?? sid}`,
       })
       if (mr.ok) {
         found.t.worktree = null
@@ -179,7 +179,7 @@ export function apply(ctx) {
     runGate,
   })
 
-  console.log('[helmsman-acceptance] acceptance gate mounted (Done → verify + evidence → suspend/merge)')
+  console.log('[deepkode-acceptance] acceptance gate mounted (Done → verify + evidence → suspend/merge)')
 }
 
 export default { name, inject, apply }

@@ -1,6 +1,6 @@
-# Helmsman architecture deep dive
+# Deepkode architecture deep dive
 
-This document walks through how Helmsman is put together: which processes run, how a task moves from "card" to "merged change", where state lives, and how the frontend stays in sync. The last section lists gaps and bugs found while reading the code. They are worth knowing before you rely on a feature the UI or README advertises.
+This document walks through how Deepkode is put together: which processes run, how a task moves from "card" to "merged change", where state lives, and how the frontend stays in sync. The last section lists gaps and bugs found while reading the code. They are worth knowing before you rely on a feature the UI or README advertises.
 
 File references use `path:line` and match the tree at the time of writing.
 
@@ -8,7 +8,7 @@ File references use `path:line` and match the tree at the time of writing.
 
 ## 1. The big picture
 
-Helmsman is a task board for coding agents. You register a project directory, create **cards**, and each card is executed by one or more agent **sessions** (called *executions* or *generations*). When a session finishes, its output is distilled into a per-project **knowledge base**, and the next task's first prompt is assembled with relevant knowledge from it.
+Deepkode is a task board for coding agents. You register a project directory, create **cards**, and each card is executed by one or more agent **sessions** (called *executions* or *generations*). When a session finishes, its output is distilled into a per-project **knowledge base**, and the next task's first prompt is assembled with relevant knowledge from it.
 
 There are only two processes:
 
@@ -16,11 +16,11 @@ There are only two processes:
  Browser ──HTTP/WS──▶ Vite dev server :5173 ──proxy /api, /api/events──▶ dsh engine :3081
  (React + zustand)                                                          │
                                                                             ├─ DeepSeek Harness plugins (agents, tools, sandbox, LLM, JSONL persistence, CWL eviction…)
-                                                                            └─ Helmsman plugins (dsh/helmsman-*.js): HTTP API, projection, orchestration,
+                                                                            └─ Deepkode plugins (dsh/deepkode-*.js): HTTP API, projection, orchestration,
                                                                                approvals, acceptance gate, knowledge base, worktrees, SQLite
 ```
 
-- **Engine (`dsh/`)**: a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) process booted by `dsh/launcher.mjs` from the composition file `dsh/cordis.yml`. All Helmsman business logic runs *inside* this process as cordis plugins, so there is no separate backend service. The v1 design (a separate `server-ts` process speaking ACP to the engine, with a Rust observer tailing JSONL) has been retired. Several comments and `dsh/README.md` still describe that v1 world.
+- **Engine (`dsh/`)**: a [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) process booted by `dsh/launcher.mjs` from the composition file `dsh/cordis.yml`. All Deepkode business logic runs *inside* this process as cordis plugins, so there is no separate backend service. The v1 design (a separate `server-ts` process speaking ACP to the engine, with a Rust observer tailing JSONL) has been retired. Several comments and `dsh/README.md` still describe that v1 world.
 - **Frontend (`web/`)**: a Vite + React 18 + zustand SPA. It holds a local copy of the server's projection, refreshes it over REST, and uses a WebSocket (with an SSE fallback) as a "something changed" signal.
 
 ### 1.1 The cordis composition
@@ -29,33 +29,33 @@ There are only two processes:
 
 | Group | Plugins | Notes |
 |---|---|---|
-| Session plumbing | `dsh-session-title`, `dsh-session-title-first-prompt-llm`, `dsh-session-persistence-jsonl`, `dsh-session-checkpoint-policy`, `dsh-session-projection` | Sessions persist as `.sessions/**/session.jsonl` (`HELMSMAN_SESSIONS_ROOT`). |
+| Session plumbing | `dsh-session-title`, `dsh-session-title-first-prompt-llm`, `dsh-session-persistence-jsonl`, `dsh-session-checkpoint-policy`, `dsh-session-projection` | Sessions persist as `.sessions/**/session.jsonl` (`DEEPKODE_SESSIONS_ROOT`). |
 | LLM | `dsh-llm-deepseek` | `deepseek-v4-flash` / `deepseek-v4-pro`, 128K context, thinking enabled, `reasoningEffort: max`. |
-| Agent spine | `dsh-agent-spine-demo` | No pre-built agents; the Helmsman persona is defined here. |
+| Agent spine | `dsh-agent-spine-demo` | No pre-built agents; the Deepkode persona is defined here. |
 | Context management | `dsh-token-meter`, `dsh-compaction-basic` (compacts at 80%), `dsh-cwl` | `dsh-cwl` is the in-house structured eviction plugin (see §8). |
 | Tools | bash, fs, subagent (spawn/fork), workflow, ralph, todo | `dsh-fs-sandbox` + `dsh-sandbox-policy: workspace-write`: an agent can only write its cwd and `/tmp`. |
-| Approvals | `dsh-user-approval` (`policy: ask`) | Fails closed when nothing answers. Helmsman's answerer is `helmsman-approval`. |
+| Approvals | `dsh-user-approval` (`policy: ask`) | Fails closed when nothing answers. Deepkode's answerer is `deepkode-approval`. |
 | Presets | `dsh-agent-presets` | Roots at `dsh/agent-presets/` (`code-concise`, `distill`, `guard`). |
-| Helmsman | `model-select`, `webserver` (:3081), `helmsman-tasks`, `-acceptance`, `-approval`, `-kb`, `-worktree`, `-board`, `-persist`, `-api` | Wired to each other through `ctx.provide` / `ctx.get` services. |
+| Deepkode | `model-select`, `webserver` (:3081), `deepkode-tasks`, `-acceptance`, `-approval`, `-kb`, `-worktree`, `-board`, `-persist`, `-api` | Wired to each other through `ctx.provide` / `ctx.get` services. |
 
 The other `*.cordis.yml` files (`board`, `gateway`, `kb`, `tasks`, …) are trimmed copies used to validate one plugin at a time on other ports.
 
-### 1.2 Helmsman plugins and the services they provide
+### 1.2 Deepkode plugins and the services they provide
 
 | Plugin | File | Provides | Role |
 |---|---|---|---|
-| board | `dsh/helmsman-board.js` | `helmsmanBoard` | Owns the in-memory **projection**. Folds every `session/event` into it, and pushes events to the browser over WS `/api/events` (SSE fallback). |
-| persist | `dsh/helmsman-persist.js` | `helmsmanStorage` | Opens SQLite (`Storage`), rebuilds the projection at startup by replaying JSONL logs, then merges it into the board. |
-| storage | `dsh/helmsman-storage.js` | (class) | better-sqlite3 schema + queries (compiled from TS; that is why it uses `\uXXXX` escapes and `void 0`). |
-| tasks | `dsh/helmsman-tasks.js` | `helmsmanTasks` | `createTask` / `sendComment` / `forkTask` / `cancelTask` / `getTaskStatus` on top of `ctx.agents`. |
-| worktree | `dsh/helmsman-worktree.js` | `helmsmanWorktree` | `git worktree add/remove`, merge back with `--no-ff`. |
-| kb | `dsh/helmsman-kb.js` | `helmsmanKb` | Knowledge base: auto-capture on Done, hybrid retrieval, prompt assembly, `/api/kb/*`. |
-| embedding | `dsh/helmsman-embedding.js` | (module) | Local `bge-small-zh-v1.5` embeddings via transformers.js, lazily loaded, degrade to `null`. |
-| acceptance | `dsh/helmsman-acceptance.js` | `helmsmanAcceptance` | Acceptance gate on Done: runs the card's criteria command, collects git evidence, then suspends for approval or merges. |
-| approval | `dsh/helmsman-approval.js` | — | The `approval/request` answerer, plus `/api/approvals*` and `/api/policies*`. |
-| api | `dsh/helmsman-api.js` | — | Projects, cards, tasks, chats, presets/profiles, settings, metrics, pricing, experiments, fs browsing, file preview, repo status. |
+| board | `dsh/deepkode-board.js` | `deepkodeBoard` | Owns the in-memory **projection**. Folds every `session/event` into it, and pushes events to the browser over WS `/api/events` (SSE fallback). |
+| persist | `dsh/deepkode-persist.js` | `deepkodeStorage` | Opens SQLite (`Storage`), rebuilds the projection at startup by replaying JSONL logs, then merges it into the board. |
+| storage | `dsh/deepkode-storage.js` | (class) | better-sqlite3 schema + queries (compiled from TS; that is why it uses `\uXXXX` escapes and `void 0`). |
+| tasks | `dsh/deepkode-tasks.js` | `deepkodeTasks` | `createTask` / `sendComment` / `forkTask` / `cancelTask` / `getTaskStatus` on top of `ctx.agents`. |
+| worktree | `dsh/deepkode-worktree.js` | `deepkodeWorktree` | `git worktree add/remove`, merge back with `--no-ff`. |
+| kb | `dsh/deepkode-kb.js` | `deepkodeKb` | Knowledge base: auto-capture on Done, hybrid retrieval, prompt assembly, `/api/kb/*`. |
+| embedding | `dsh/deepkode-embedding.js` | (module) | Local `bge-small-zh-v1.5` embeddings via transformers.js, lazily loaded, degrade to `null`. |
+| acceptance | `dsh/deepkode-acceptance.js` | `deepkodeAcceptance` | Acceptance gate on Done: runs the card's criteria command, collects git evidence, then suspends for approval or merges. |
+| approval | `dsh/deepkode-approval.js` | — | The `approval/request` answerer, plus `/api/approvals*` and `/api/policies*`. |
+| api | `dsh/deepkode-api.js` | — | Projects, cards, tasks, chats, presets/profiles, settings, metrics, pricing, experiments, fs browsing, file preview, repo status. |
 | model-select | `dsh/model-select.js` | — | Per-session model switching through a shared JSON file (not wired up, see §10). |
-| gateway | `dsh/helmsman-gateway.js` | — | `/api/health`, `/api/ping`. Only used by `gateway.cordis.yml`. |
+| gateway | `dsh/deepkode-gateway.js` | — | `/api/health`, `/api/ping`. Only used by `gateway.cordis.yml`. |
 | guard preset | `dsh/agent-presets/guard/guard-plugin.js` | — | `tools/pre-execute` hook: dangerous bash commands → `{kind:'ask'}` → approval queue. |
 
 ---
@@ -68,7 +68,7 @@ Project ─┬─ Card (asset: requirement | bug | task, milestone, deps[], crit
          └─ Chat (a standalone session, not on the board)
 ```
 
-- **Card = asset**: the thing you want done. Its board status is the status of its **latest** execution (`exec_order` last entry, `latestExecutionState` in `dsh/helmsman-projection.js:61`).
+- **Card = asset**: the thing you want done. Its board status is the status of its **latest** execution (`exec_order` last entry, `latestExecutionState` in `dsh/deepkode-projection.js:61`).
 - **Execution = session**: forking or re-running a card creates a *new* session (a new generation). The old event stream is kept so generations can be compared.
 - **Chat**: a "simple session" for Q&A. It never appears on the board, and can be promoted to a card.
 
@@ -76,7 +76,7 @@ Project ─┬─ Card (asset: requirement | bug | task, milestone, deps[], crit
 
 `newProjection()` → `{ projects: {pid: {id,name,path,cards:{}, chats:{}}}, sessionProject: {sid→pid}, sessionCard: {sid→cardId|''} }`.
 
-Each `TaskState` (`newTaskState`, `dsh/helmsman-projection.js:10`) holds `status`, `turns`, `steps`, `tool_calls`, bounded `activities` (200: `Text` / `Reasoning` / `ToolStart` / `ToolResult`, each with `at` + `turn`), bounded `comments` (200, user messages only), `usage` buckets, `model`, `title`, `waiting`, `worktree`, `brief_snapshot`, and so on.
+Each `TaskState` (`newTaskState`, `dsh/deepkode-projection.js:10`) holds `status`, `turns`, `steps`, `tool_calls`, bounded `activities` (200: `Text` / `Reasoning` / `ToolStart` / `ToolResult`, each with `at` + `turn`), bounded `comments` (200, user messages only), `usage` buckets, `model`, `title`, `waiting`, `worktree`, `brief_snapshot`, and so on.
 
 `foldTask` (`:130`) is a pure, incremental reducer over dsh session events:
 
@@ -93,9 +93,9 @@ Each `TaskState` (`newTaskState`, `dsh/helmsman-projection.js:10`) holds `status
 
 Because the reducer is pure, live folding and startup replay go through the same code path.
 
-### 2.2 SQLite (`dsh/.helmsman.db`, `HELMSMAN_DB`)
+### 2.2 SQLite (`dsh/.deepkode.db`, `DEEPKODE_DB`)
 
-Tables in `dsh/helmsman-storage.js`:
+Tables in `dsh/deepkode-storage.js`:
 
 | Table | Purpose |
 |---|---|
@@ -120,7 +120,7 @@ Session *content* never goes into SQLite. It lives in the JSONL logs, and the pr
 ```
 NewTaskModal ──POST /api/projects/:pid/cards──▶ board.ensureCard + storage.upsertCard     (card only, Pending)
 Kanban "Run" ──POST /api/cards/:id/executions──▶ tasks.createTask
-                                                   1. worktree.prepare(repo, card, key) → .helmsman/worktrees/<key> on branch helmsman/<card>-<key>
+                                                   1. worktree.prepare(repo, card, key) → .deepkode/worktrees/<key> on branch deepkode/<card>-<key>
                                                    2. board.registerSession + storage.upsertExecution   (register BEFORE the agent emits events)
                                                    3. agents.create({sessionId, meta:{cwd: worktree}, setup: mount preset?})
                                                    4. kb.assembleTaskPromptFull(brief) → first prompt (+ brief_snapshot)
@@ -138,7 +138,7 @@ Approval card "Approve" ──POST /api/approvals/:id──▶ decideApproval �
 
 Details worth knowing:
 
-- **Isolation** (`dsh/helmsman-tasks.js:25-37`): only card executions in a git repo with a `HEAD` get a worktree. Otherwise, or if `git worktree add` fails, the agent runs in the shared project directory and `t.isolated = true` (the UI shows "⚠ Running in shared directory"). `.helmsman/worktrees/` is added to `.git/info/exclude`.
+- **Isolation** (`dsh/deepkode-tasks.js:25-37`): only card executions in a git repo with a `HEAD` get a worktree. Otherwise, or if `git worktree add` fails, the agent runs in the shared project directory and `t.isolated = true` (the UI shows "⚠ Running in shared directory"). `.deepkode/worktrees/` is added to `.git/info/exclude`.
 - **Comments are the control channel**: `POST /api/tasks/:sid/comments` calls `agent.followup` with a user message. If the agent isn't live (e.g. after a restart), it is first resumed with `agents.resume`.
 - **Forking a chat** (`forkTask`) copies the source session's sequenced events as the `seed` of a new session and folds them into the projection by hand.
 - **Calibration** (`POST /api/cards/:id/calibrate`) starts a session prompted to propose acceptance criteria and end with the marker `[ACCEPTANCE CRITERIA DONE]`, flagged `calib: true`.
@@ -163,9 +163,9 @@ There are two separate concepts:
 
 ### 5.1 Capture
 
-`helmsman-kb` listens to `session/event`. On `turn/end` for a registered session whose projection status is **Done** and that produced Text, it takes the last 2000 characters of Text output and runs **distill**:
+`deepkode-kb` listens to `session/event`. On `turn/end` for a registered session whose projection status is **Done** and that produced Text, it takes the last 2000 characters of Text output and runs **distill**:
 
-1. `distillWithEngine` (`dsh/helmsman-kb.js:291`) creates a throwaway agent with `cwd: /tmp`, removes every restrictable tool, sends `buildDistillPrompt` (title + output tail + a strict JSON schema), waits for idle (120 s timeout), and parses the JSON (`parseDistillJson` tolerates code fences).
+1. `distillWithEngine` (`dsh/deepkode-kb.js:291`) creates a throwaway agent with `cwd: /tmp`, removes every restrictable tool, sends `buildDistillPrompt` (title + output tail + a strict JSON schema), waits for idle (120 s timeout), and parses the JSON (`parseDistillJson` tolerates code fences).
 2. On success it makes a note with `trust: 'agent-generated'`, including `anti_patterns` and `applicability` (the "WikiSkill" fields). On failure it falls back to a rule-based note: the title + the first 10 text activities.
 3. If a note from the same session already exists, it is upgraded in place (`version + 1`) instead of duplicated.
 
@@ -201,7 +201,7 @@ With `internalize: true` (experiment group B), the hits are instead rendered as 
 
 ## 6. Approvals and policies
 
-- **Tool permissions**: when a tool returns `{kind:'ask'}` (e.g. from the guard preset), dsh calls the `approval/request` waterfall. `helmsman-approval` answers by parking a pending promise in memory (`pending` Map, 5-minute timeout → `'unavailable'`, which fails closed). `POST /api/approvals/:id` resolves it with `allowed-once` or `rejected`, and optionally sends the comment to the agent as a follow-up message.
+- **Tool permissions**: when a tool returns `{kind:'ask'}` (e.g. from the guard preset), dsh calls the `approval/request` waterfall. `deepkode-approval` answers by parking a pending promise in memory (`pending` Map, 5-minute timeout → `'unavailable'`, which fails closed). `POST /api/approvals/:id` resolves it with `allowed-once` or `rejected`, and optionally sends the comment to the agent as a follow-up message.
 - **Acceptance approvals** are persisted in SQLite and merged into `GET /api/approvals`.
 - **Policies** (`policies` table) count decisions per (kind, scope, outcome). Once a count reaches 2, `policySuggestion` can offer "adopt the usual decision", and the approval card renders it as a one-click recommendation.
 - **The guard preset** (`guard-plugin.js`) matches bash commands against regexes (rm -rf, sudo, git push / reset --hard / clean -f / branch -D, curl|sh, mkfs, shutdown, kill -9, chmod 777, chown -R) after a prefix allowlist (`rm -rf /tmp/`, `rm -rf dist`, `rm -rf node_modules`, …).
@@ -210,7 +210,7 @@ With `internalize: true` (experiment group B), the hits are instead rendered as 
 
 ## 7. Persistence and restart recovery
 
-At startup `helmsman-persist`:
+At startup `deepkode-persist`:
 
 1. loads projects and cards from SQLite into a fresh projection;
 2. builds a `session → card` map from `executions`;
@@ -225,7 +225,7 @@ The board then keeps folding live events.
 
 ## 8. Cost, metrics and the CWL experiments
 
-- **Pricing** (`dsh/helmsman-api.js:20-52`): DeepSeek V4 peak/off-peak prices in CNY per million tokens. Peak is Mon–Fri 9–12 and 14–18 Beijing time, and off-peak is half price. A model id containing `pro` uses pro prices. Reasoning tokens are billed at the output price.
+- **Pricing** (`dsh/deepkode-api.js:20-52`): DeepSeek V4 peak/off-peak prices in CNY per million tokens. Peak is Mon–Fri 9–12 and 14–18 Beijing time, and off-peak is half price. A model id containing `pro` uses pro prices. Reasoning tokens are billed at the output price.
 - **`GET /api/metrics`** derives one row per card execution from the projection (turns, steps, token buckets, cost at the execution's finish time). The Metrics view plots cost / cumulative cost / turns / cache hit along execution order.
 - **CWL** (`dsh-cwl`, external plugin): before each LLM step it checks a token budget (`DSH_CWL_BUDGET`) and deterministically replaces the oldest completed *episodes* with stubs, keeping causal structure and never evicting user messages. `benchmarks/` contains the two harnesses and reports:
   - Round 1 (`REPORT-round1.md`): 6 short tasks under an artificially low budget. Eviction hurt: 103 evictions, 2.5× the cost. Phase merging plus a dependency graph (v2) cut evictions by 90%, but there was still no net benefit for short tasks.
@@ -267,14 +267,14 @@ These are things the UI, README or comments describe that the code doesn't do (o
 
 ### Functional gaps (feature advertised, not wired up)
 
-1. **New cards don't run automatically.** The modal says "Create and run", and comments say "a new card runs automatically", but `POST /api/projects/:pid/cards` (`dsh/helmsman-api.js:205`) only creates the card. An execution starts only when you press **Run** on the board (`POST /api/cards/:id/executions`). The `preset`, `calibrate` and `budget` fields the modal sends are ignored or only stored.
+1. **New cards don't run automatically.** The modal says "Create and run", and comments say "a new card runs automatically", but `POST /api/projects/:pid/cards` (`dsh/deepkode-api.js:205`) only creates the card. An execution starts only when you press **Run** on the board (`POST /api/cards/:id/executions`). The `preset`, `calibrate` and `budget` fields the modal sends are ignored or only stored.
 2. **Profiles barely affect execution.** The chosen profile isn't passed to `createTask`. Mode (plan/goal), approval (auto/yolo) and sandbox have no runtime effect. Only the acceptance gate reads the project's *default* profile. The guard preset, and therefore the command allowlist, is never mounted unless a caller passes `preset: 'guard'`.
-3. **Plan / calibrate / checkpoint markers are never detected.** `detectPlanCompletion` and `extractMarkerText` (`dsh/helmsman-projection.js:359-380`) are exported but unused. Nothing turns `[PLAN DONE]` or `[ACCEPTANCE CRITERIA DONE]` into a `Waiting`, and calibrated criteria are never written back to the card.
+3. **Plan / calibrate / checkpoint markers are never detected.** `detectPlanCompletion` and `extractMarkerText` (`dsh/deepkode-projection.js:359-380`) are exported but unused. Nothing turns `[PLAN DONE]` or `[ACCEPTANCE CRITERIA DONE]` into a `Waiting`, and calibrated criteria are never written back to the card.
 4. **Dependencies don't gate anything server-side.** `validateDeps` and `depsMet` are unused, card creation doesn't validate deps, and nothing auto-starts a card when its upstream finishes. On the frontend, `GraphView` (`web/src/views/GraphView.tsx:26,85,101`) and the drawer read `deps` from the latest *execution*, but executions never carry `deps` (only cards do), so the graph shows no edges.
-5. **Metrics aren't persisted.** `insertMetric` is never called, so `storage.listMetrics()` is always empty. That has three effects: knowledge debt (§5.3) is always `idle`, the KB "never cited / possibly toxic" filters are always empty (notes also never carry a `debt` field), and the drawer's history-based cost backfill never has data. `/api/metrics` hard-codes `verified: false` (`dsh/helmsman-api.js:729`), so the Metrics view reports a **0% acceptance pass rate** instead of "no acceptance criteria".
-6. **Settings are saved but not read.** `retrieval_threshold` and `brief_entries` are stored by `PUT /api/projects/:pid/settings`, but assembly hard-codes `threshold: 0.15, maxKbEntries: 5` (`dsh/helmsman-kb.js:589-590`). The `demote` map is computed and passed down but never applied in `retrieveHybrid`.
-7. **Model switching is a no-op.** The chat views POST to `/api/sessions/:sid/model`, but no plugin registers that route, and nothing writes `.helmsman/model-selection.json`, which `model-select.js` reads.
-8. **"Save chat to KB" saves nothing.** `POST /api/chats/:sid/kb` returns `{ note: null }` (`dsh/helmsman-api.js:682`), yet the UI toasts "Saved to knowledge base".
+5. **Metrics aren't persisted.** `insertMetric` is never called, so `storage.listMetrics()` is always empty. That has three effects: knowledge debt (§5.3) is always `idle`, the KB "never cited / possibly toxic" filters are always empty (notes also never carry a `debt` field), and the drawer's history-based cost backfill never has data. `/api/metrics` hard-codes `verified: false` (`dsh/deepkode-api.js:729`), so the Metrics view reports a **0% acceptance pass rate** instead of "no acceptance criteria".
+6. **Settings are saved but not read.** `retrieval_threshold` and `brief_entries` are stored by `PUT /api/projects/:pid/settings`, but assembly hard-codes `threshold: 0.15, maxKbEntries: 5` (`dsh/deepkode-kb.js:589-590`). The `demote` map is computed and passed down but never applied in `retrieveHybrid`.
+7. **Model switching is a no-op.** The chat views POST to `/api/sessions/:sid/model`, but no plugin registers that route, and nothing writes `.deepkode/model-selection.json`, which `model-select.js` reads.
+8. **"Save chat to KB" saves nothing.** `POST /api/chats/:sid/kb` returns `{ note: null }` (`dsh/deepkode-api.js:682`), yet the UI toasts "Saved to knowledge base".
 9. **Policy learning is half-wired.** `rememberPolicy` is defined but never called, and the `remember` flag is ignored. `policy_suggestion` is never attached to approval items, so the recommendation UI never appears.
 10. **No concurrency limit.** The README lists "a limit on simultaneous tasks", but none exists.
 11. **The Experiment view is hidden for good reason.** `/api/experiments/compare` returns `{a, b: []}`, while the view expects `{groups, delta, verdict}` and would crash.
@@ -282,10 +282,10 @@ These are things the UI, README or comments describe that the code doesn't do (o
 ### Bugs
 
 12. **Approval decisions from the drawer and session page never find the acceptance approval.** Both look for `a.outcome === null` (`web/src/views/TaskDetailDrawer.tsx:171`, `SessionDetailView.tsx:173`), but acceptance items in `GET /api/approvals` have no `outcome` field (it is `undefined`), so the user gets "No pending approval found". The Approvals view itself works.
-13. **Permission approvals get a random project id.** `project_id` is `'p-' + Date.now()` (`dsh/helmsman-approval.js:42`), so `?project=` filtering hides every tool-permission request from the Approvals view.
+13. **Permission approvals get a random project id.** `project_id` is `'p-' + Date.now()` (`dsh/deepkode-approval.js:42`), so `?project=` filtering hides every tool-permission request from the Approvals view.
 14. **Approval id collisions.** In-memory permission ids (1, 2, …) and SQLite acceptance ids share the same `/api/approvals/:id` namespace. The handler checks SQLite first (`:155`), so permission request #1 can be routed to acceptance approval #1.
-15. **Worktree key collisions.** `worktree.prepare(cwd, card_id, sid.slice(0, 8))` (`dsh/helmsman-tasks.js:30`) uses `task-` plus 3 hex characters (4096 values). Paths are `.helmsman/worktrees/<key>` regardless of card, so collisions make `git worktree add` fail, and the execution silently runs in the shared directory.
-16. **Startup replay can abort on one bad log.** `dirname` is used but not imported in `dsh/helmsman-persist.js:151` (only `basename` and `resolve` are imported). A `session.jsonl` without an `id` in its header throws a `ReferenceError`, which aborts the whole replay. The error is caught and logged, and every session is then missing from the board.
+15. **Worktree key collisions.** `worktree.prepare(cwd, card_id, sid.slice(0, 8))` (`dsh/deepkode-tasks.js:30`) uses `task-` plus 3 hex characters (4096 values). Paths are `.deepkode/worktrees/<key>` regardless of card, so collisions make `git worktree add` fail, and the execution silently runs in the shared directory.
+16. **Startup replay can abort on one bad log.** `dirname` is used but not imported in `dsh/deepkode-persist.js:151` (only `basename` and `resolve` are imported). A `session.jsonl` without an `id` in its header throws a `ReferenceError`, which aborts the whole replay. The error is caught and logged, and every session is then missing from the board.
 17. **Live updates and streaming are keyed to the wrong session.** The board attaches `id` to every WS frame, but `applyWsEvent` only updates `activeSessionId` on events with `type === 'session'` (`web/src/store/projection.ts:630`). Otherwise it is set only when the user sends a chat message. With several tasks running, streamed text and live usage pile onto whichever session was set last. Using `ev.id` directly would fix it.
 18. **Tool arguments missing in the session view.** `SessionDetailView` looks up tool arguments by tool *name* in a map keyed by `call_id` (`web/src/views/SessionDetailView.tsx:131`), so arguments never show. (`TrajectoryView` does this correctly.)
 19. **Non-persisted mutations.** Manual status marks (`POST /api/cards/:id/status`), chat archive/restore flags, and cards created by chat promotion (no `upsertCard`, and no execution started) live only in memory and disappear on restart.
@@ -296,7 +296,7 @@ These are things the UI, README or comments describe that the code doesn't do (o
 ### Security notes (it's a local single-user tool, but still)
 
 23. **No authentication, exposed to the LAN.** The engine binds `127.0.0.1`, but the Vite dev server listens on `0.0.0.0` and proxies `/api`. Anyone on the same network can therefore browse your home directory (`/api/fs/list`, `/api/fs/find`), register any directory as a project, read files in it, and start agents in it. Consider `host: '127.0.0.1'` in `web/vite.config.ts`.
-24. **Acceptance criteria are run as shell commands.** `runAcceptance` (`dsh/helmsman-acceptance.js:59`) passes `card.criteria` to `exec`. That is by design, but any client that can create a card can run arbitrary commands, which combines badly with item 23.
+24. **Acceptance criteria are run as shell commands.** `runAcceptance` (`dsh/deepkode-acceptance.js:59`) passes `card.criteria` to `exec`. That is by design, but any client that can create a card can run arbitrary commands, which combines badly with item 23.
 25. **The guard allowlist is prefix-based**, so `rm -rf /tmp/x && rm -rf ~` matches the allowed prefix `rm -rf /tmp/` and skips every danger check. Chained commands (`;`, `&&`, `|`) should be split before matching.
 
 ---
@@ -330,6 +330,6 @@ The repository was originally written in Chinese and has been translated to Engl
 - All LLM-facing prompts (distill prompt, assembly headers, calibration brief, selection-action prompts, probe messages) are now English.
 - The built-in profile names are now Standard / Cautious / Surfing / Delivery. Existing databases keep the names they were seeded with.
 - `benchmarks/data/long-tasks.json` is now English. The numbers in the two reports were measured with the Chinese task text.
-- Kept on purpose: the bge query instruction in `dsh/helmsman-embedding.js` (input for a Chinese embedding model) and the CJK ranges in the tokenizer/detector regexes. The knowledge base still handles Chinese content.
+- Kept on purpose: the bge query instruction in `dsh/deepkode-embedding.js` (input for a Chinese embedding model) and the CJK ranges in the tokenizer/detector regexes. The knowledge base still handles Chinese content.
 - `docs/文件去重CLI-设计说明.md` was renamed to `docs/file-dedupe-cli-design.md`.
 - The browser speech-recognition locale (voice input is hidden) changed from `zh-CN` to `en-US`.

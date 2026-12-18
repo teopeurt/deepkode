@@ -9,13 +9,13 @@ export default defineConfig({
   plugins: [react()],
   server: {
     // Loopback by default: the dev server proxies the whole API, so exposing it exposes the engine.
-    // Opt in to remote access with HELMSMAN_WEB_HOST=0.0.0.0 (and put TLS in front, see docs/SECURITY.md).
-    host: process.env.HELMSMAN_WEB_HOST ?? '127.0.0.1',
+    // Opt in to remote access with DEEPKODE_WEB_HOST=0.0.0.0 (and put TLS in front, see docs/SECURITY.md).
+    host: process.env.DEEPKODE_WEB_HOST ?? '127.0.0.1',
     port: 5173,
     proxy: {
-      // REST + WS (/api/events) are all proxied to the helmsman service; ws:true lets /api/events go through the WebSocket upgrade.
+      // REST + WS (/api/events) are all proxied to the deepkode service; ws:true lets /api/events go through the WebSocket upgrade.
       '/api': {
-        target: process.env.HELMSMAN_ENGINE_URL ?? 'http://127.0.0.1:3081',
+        target: process.env.DEEPKODE_ENGINE_URL ?? 'http://127.0.0.1:3081',
         // Keep the browser's Host header: the engine's same-origin (CSRF) check compares it with Origin.
         changeOrigin: false,
         // Adds X-Forwarded-For so the engine's login throttling sees the real client, not the proxy.

@@ -1,7 +1,7 @@
 # CWL Structured Eviction — Experiment Report (Round 1)
 
 > Date: 2026-09 | Paradigm: arXiv:2606.11213 (Context Window Lifecycle)
-> In-house implementation: standalone plugin `dsh-cwl` (consumed by Helmsman as a dependency) | Experiment script: `run-cwl-experiment.mjs`
+> In-house implementation: standalone plugin `dsh-cwl` (consumed by Deepkode as a dependency) | Experiment script: `run-cwl-experiment.mjs`
 
 ## Conclusion first (the honest version)
 

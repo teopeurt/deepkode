@@ -47,7 +47,7 @@ export function Sidebar() {
     <aside id="sidebar">
       <div className="side-brand">
         <div className="app-badge"><BrandMark size={24} /></div>
-        <b>Helmsman</b>
+        <b>Deepkode</b>
       </div>
       <div className="side-filter">
         <Icon name="search" size="sm" />

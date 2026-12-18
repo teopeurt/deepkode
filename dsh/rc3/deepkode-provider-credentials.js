@@ -1,6 +1,6 @@
 import { credentialRef } from '@deepseek-ai/dsh-credentials'
 
-export const name = 'helmsman-provider-credentials'
+export const name = 'deepkode-provider-credentials'
 export const inject = ['webServer', 'credentials']
 export const KEY_PROVIDERS = Object.freeze({
   deepseek: { label: 'DeepSeek', ref: 'DEEPSEEK_API_KEY' },

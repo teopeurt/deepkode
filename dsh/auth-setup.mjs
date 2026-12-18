@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Set (or reset) the Helmsman owner password: writes a scrypt hash to HELMSMAN_AUTH_FILE (default ./.helmsman-auth.json, mode 600).
+// Set (or reset) the Deepkode owner password: writes a scrypt hash to DEEPKODE_AUTH_FILE (default ./.deepkode-auth.json, mode 600).
 // Interactive: the password is read without echo and never appears in argv, env or shell history.
 // Piped (automation): the first line of stdin is the password.
 // After a reset, restart the engine — that also invalidates every existing session.
-import { authFilePath, writeCredential, validatePassword } from './helmsman-auth.js'
+import { authFilePath, writeCredential, validatePassword } from './deepkode-auth.js'
 
 function readSecret(prompt) {
   return new Promise((resolve, reject) => {
@@ -36,7 +36,7 @@ function readSecret(prompt) {
 }
 
 const file = authFilePath()
-const pw = await readSecret(`New Helmsman password (min 12 chars): `)
+const pw = await readSecret(`New Deepkode password (min 12 chars): `)
 const bad = validatePassword(pw)
 if (bad) { process.stderr.write(`error: ${bad}\n`); process.exit(1) }
 if (process.stdin.isTTY) {

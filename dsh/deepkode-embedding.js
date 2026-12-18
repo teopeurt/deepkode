@@ -1,9 +1,9 @@
-// [helmsman] D3-8 local vector embeddings (migrated from server-ts/embedding.ts).
+// [deepkode] D3-8 local vector embeddings (migrated from server-ts/embedding.ts).
 // transformers.js + bge-small-zh-v1.5 (512-dim ONNX, ~95MB):
 //   - Lazy loading: the model is only loaded on the first embed (HF cache defaults to ~/.cache/huggingface, override with HF_HOME)
 //   - Degradation: model load/inference failure → null, and the caller falls back to rule-based retrieval (nothing breaks)
 //   - bge retrieval prefix: an instruction prefix on the query side only (not on documents), for Chinese queries
-// Pure-function module: registers no plugin service; helmsman-kb imports it statically.
+// Pure-function module: registers no plugin service; deepkode-kb imports it statically.
 import { pipeline } from '@huggingface/transformers'
 
 const MODEL = 'Xenova/bge-small-zh-v1.5'
@@ -22,7 +22,7 @@ export async function getEmbedder() {
       pipe = await pipeline('feature-extraction', MODEL)
       return pipe
     } catch (e) {
-      console.error(`[helmsman-embedding] model failed to load (${MODEL}); retrieval falls back to the rule channel:`, e?.message ?? e)
+      console.error(`[deepkode-embedding] model failed to load (${MODEL}); retrieval falls back to the rule channel:`, e?.message ?? e)
       pipe = null
       return null
     }

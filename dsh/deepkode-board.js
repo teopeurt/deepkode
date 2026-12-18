@@ -1,8 +1,8 @@
-// [helmsman] Observation/projection plugin: live session/event stream → board projection (the projection owner).
-// Owns the Projection (helmsman-projection pure functions) and folds engine session/events into it.
+// [deepkode] Observation/projection plugin: live session/event stream → board projection (the projection owner).
+// Owns the Projection (deepkode-projection pure functions) and folds engine session/events into it.
 // Provides internal services: registerSession / getProjection (used by the tasks/api plugins via ctx.provide).
 // Replaces v1's tail.ts (polling the JSONL) + recovery.ts (startup replay) + the projection ownership in index.ts.
-export const name = 'helmsman-board'
+export const name = 'deepkode-board'
 export const inject = ['sessions', 'webServer']
 
 import { WebSocketServer } from 'ws'
@@ -14,7 +14,7 @@ import {
   foldSession,
   foldTask,
   removeProject,
-} from './helmsman-projection.js'
+} from './deepkode-projection.js'
 
 export function apply(ctx) {
   const { webServer } = ctx
@@ -29,8 +29,8 @@ export function apply(ctx) {
     }
   })
 
-  // Internal service for other plugins (helmsman-api / helmsman-tasks use it via ctx.get('helmsmanBoard'))
-  ctx.provide('helmsmanBoard', {
+  // Internal service for other plugins (deepkode-api / deepkode-tasks use it via ctx.get('deepkodeBoard'))
+  ctx.provide('deepkodeBoard', {
     get projection() { return proj },
     ensureProject: (id, name, path) => ensureProject(proj, id, name, path),
     ensureCard: (projectId, meta) => ensureCard(proj, projectId, meta),
@@ -110,7 +110,7 @@ export function apply(ctx) {
     forwardEvent(session, event)
   })
 
-  console.log('[helmsman-board] projection owner ready, folding session/events live')
+  console.log('[deepkode-board] projection owner ready, folding session/events live')
 }
 
 export default { name, inject, apply }

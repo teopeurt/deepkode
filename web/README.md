@@ -1,6 +1,6 @@
 # web —— frontend (Web first, Tauri later)
 
-The Helmsman task-workspace frontend **P0 skeleton** (Vite + React 18 + TypeScript + zustand).
+The Deepkode task-workspace frontend **P0 skeleton** (Vite + React 18 + TypeScript + zustand).
 Visual/interaction source of truth: `taskboard-v9.html` (the THEMES theme contract, layout, components and copy were all extracted from it and ported as-is).
 
 ## Quick start

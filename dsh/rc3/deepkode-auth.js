@@ -1,15 +1,15 @@
-// [helmsman] Authentication gate for the engine's HTTP/WS/SSE surface.
+// [deepkode] Authentication gate for the engine's HTTP/WS/SSE surface.
 //
 // The dsh webserver has no auth of its own (route owners are expected to enforce policy), so this plugin wraps the
 // webserver's route lookup (`match`), upgrade lookup (`upgrades.get`) and fallback seat. Every route registered by ANY
 // plugin — before or after this one — is therefore gated; there is no per-handler opt-in to forget.
 //
-//   Credential : one owner password, stored as a scrypt hash in a mode-600 file (HELMSMAN_AUTH_FILE, default ./.helmsman-auth.json).
+//   Credential : one owner password, stored as a scrypt hash in a mode-600 file (DEEPKODE_AUTH_FILE, default ./.deepkode-auth.json).
 //                Create it with `node auth-setup.mjs`. No credential → the engine refuses to start (fail closed).
 //   Session    : random 256-bit token in an HttpOnly cookie; only its SHA-256 is kept server-side (in memory).
 //                Idle + absolute timeouts; logout (optionally "everywhere") closes that session's live WS/SSE streams.
 //   CSRF       : state-changing requests and WS upgrades must be same-origin (Origin host == Host) or allow-listed
-//                (HELMSMAN_ALLOWED_ORIGINS, comma separated); Sec-Fetch-Site: cross-site is rejected.
+//                (DEEPKODE_ALLOWED_ORIGINS, comma separated); Sec-Fetch-Site: cross-site is rejected.
 //   Brute force: exponential backoff per client address and globally. Behind the Vite proxy every request arrives from
 //                loopback, so X-Forwarded-For is honoured ONLY when the TCP peer is loopback (last entry = our proxy's view).
 import { scrypt, randomBytes, timingSafeEqual, createHash } from 'node:crypto'
@@ -17,20 +17,20 @@ import { existsSync, readFileSync, writeFileSync, statSync, chmodSync, mkdirSync
 import { dirname, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
-export const name = 'helmsman-auth'
+export const name = 'deepkode-auth'
 export const inject = ['webServer', 'connection', 'connection.authentication']
 
 const scryptAsync = promisify(scrypt)
 const SCRYPT = { N: 2 ** 15, r: 8, p: 1, keylen: 64 }
 const MIN_PASSWORD_LENGTH = 12
-const COOKIE = 'hm_session'
+const COOKIE = 'deepkode_session'
 const PUBLIC_PATHS = new Set(['/api/health', '/api/auth/login', '/api/auth/status', '/api/auth/logout'])
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 
 // ---------- credential store ----------
 
 export function authFilePath() {
-  return resolve(process.env.HELMSMAN_AUTH_FILE ?? resolve(process.cwd(), '.helmsman-auth.json'))
+  return resolve(process.env.DEEPKODE_AUTH_FILE ?? resolve(process.cwd(), '.deepkode-auth.json'))
 }
 
 async function derive(password, salt, p) {
@@ -60,7 +60,7 @@ export async function writeCredential(file, password) {
 function readCredential(file) {
   const mode = statSync(file).mode & 0o777
   if (mode & 0o077) {
-    console.warn(`[helmsman-auth] ${file} was mode ${mode.toString(8)}; tightening to 600`)
+    console.warn(`[deepkode-auth] ${file} was mode ${mode.toString(8)}; tightening to 600`)
     chmodSync(file, 0o600)
   }
   const c = JSON.parse(readFileSync(file, 'utf8'))
@@ -131,25 +131,25 @@ function readJsonBody(req, limit = 4096) {
 export async function apply(ctx) {
   const { webServer } = ctx
 
-  // Credential: fail closed. HELMSMAN_PASSWORD may bootstrap a missing file, and is scrubbed from the environment either way
+  // Credential: fail closed. DEEPKODE_PASSWORD may bootstrap a missing file, and is scrubbed from the environment either way
   // so agent tasks (which run bash and inherit our env) never see it.
   const file = authFilePath()
-  const bootstrapPassword = process.env.HELMSMAN_PASSWORD
-  delete process.env.HELMSMAN_PASSWORD
+  const bootstrapPassword = process.env.DEEPKODE_PASSWORD
+  delete process.env.DEEPKODE_PASSWORD
   if (!existsSync(file)) {
     if (!bootstrapPassword) {
-      throw new Error(`[helmsman-auth] no credential at ${file}. Run \`node auth-setup.mjs\` in dsh/ (or set HELMSMAN_AUTH_FILE), then start the engine again.`)
+      throw new Error(`[deepkode-auth] no credential at ${file}. Run \`node auth-setup.mjs\` in dsh/ (or set DEEPKODE_AUTH_FILE), then start the engine again.`)
     }
     await writeCredential(file, bootstrapPassword)
-    console.log(`[helmsman-auth] credential created at ${file} from HELMSMAN_PASSWORD`)
+    console.log(`[deepkode-auth] credential created at ${file} from DEEPKODE_PASSWORD`)
   } else if (bootstrapPassword) {
-    console.warn('[helmsman-auth] HELMSMAN_PASSWORD ignored: a credential file already exists (re-run auth-setup.mjs to change it)')
+    console.warn('[deepkode-auth] DEEPKODE_PASSWORD ignored: a credential file already exists (re-run auth-setup.mjs to change it)')
   }
   const cred = readCredential(file)
 
-  const IDLE_MS = Number(process.env.HELMSMAN_SESSION_IDLE_MS ?? 12 * 3600_000)
-  const ABS_MS = Number(process.env.HELMSMAN_SESSION_MAX_MS ?? 7 * 24 * 3600_000)
-  const allowedOrigins = new Set(String(process.env.HELMSMAN_ALLOWED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean))
+  const IDLE_MS = Number(process.env.DEEPKODE_SESSION_IDLE_MS ?? 12 * 3600_000)
+  const ABS_MS = Number(process.env.DEEPKODE_SESSION_MAX_MS ?? 7 * 24 * 3600_000)
+  const allowedOrigins = new Set(String(process.env.DEEPKODE_ALLOWED_ORIGINS ?? '').split(',').map((s) => s.trim()).filter(Boolean))
 
   /** key(sha256 of token) → { created, last, streams:Set<() => void> } */
   const sessions = new Map()
@@ -177,14 +177,14 @@ export async function apply(ctx) {
       if (!session) return undefined
       return session.s.peer ??= ctx.connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })
     },
-  }), 'helmsman-auth.rc3-provider')
+  }), 'deepkode-auth.rc3-provider')
 
   const sweeper = setInterval(() => {
     const now = Date.now()
     for (const [key, s] of sessions) if (expired(s, now)) revoke(key)
   }, Math.min(30_000, Math.max(250, IDLE_MS / 4)))
   sweeper.unref?.()
-  ctx.effect(() => () => { clearInterval(sweeper); for (const k of [...sessions.keys()]) revoke(k) }, 'helmsman-auth.sessions')
+  ctx.effect(() => () => { clearInterval(sweeper); for (const k of [...sessions.keys()]) revoke(k) }, 'deepkode-auth.sessions')
 
   // Login throttling: exponential backoff after 5 failures, tracked per client address and globally.
   const buckets = new Map()
@@ -315,7 +315,7 @@ export async function apply(ctx) {
       const ip = clientIp(req)
       const wait = retryAfterMs(ip)
       if (wait > 0) {
-        console.warn(`[helmsman-auth] login throttled ip=${ip}`)
+        console.warn(`[deepkode-auth] login throttled ip=${ip}`)
         return sendJson(res, 429, { error: 'too many attempts' }, { 'retry-after': String(Math.ceil(wait / 1000)) })
       }
       let body
@@ -325,11 +325,11 @@ export async function apply(ctx) {
         const token = randomBytes(32).toString('base64url')
         const now = Date.now()
         sessions.set(sha256(token), { created: now, last: now, streams: new Set() })
-        console.log(`[helmsman-auth] login ok ip=${ip}`)
+        console.log(`[deepkode-auth] login ok ip=${ip}`)
         return sendJson(res, 200, { ok: true }, { 'set-cookie': cookieHeader(req, token, Math.floor(ABS_MS / 1000)) })
       }
       recordFailure(ip)
-      console.warn(`[helmsman-auth] login failed ip=${ip}`)
+      console.warn(`[deepkode-auth] login failed ip=${ip}`)
       return sendJson(res, 401, { error: 'invalid credentials' })
     },
   })
@@ -350,7 +350,7 @@ export async function apply(ctx) {
     },
   })
 
-  console.log(`[helmsman-auth] gate active: all routes require a session except ${[...PUBLIC_PATHS].join(' ')}`)
+  console.log(`[deepkode-auth] gate active: all routes require a session except ${[...PUBLIC_PATHS].join(' ')}`)
 }
 
 export default { name, inject, apply }

@@ -1,30 +1,25 @@
-// [helmsman] Task orchestration plugin (in-engine): the agents.create/followup driving surface.
-// Provides the internal service helmsmanTasks (called by helmsman-api):
+// [deepkode] Task orchestration plugin (in-engine): the agents.create/followup driving surface.
+// Provides the internal service deepkodeTasks (called by deepkode-api):
 //   createTask({cwd, brief, preset, project_id, card_id}) → {sid}
 //   sendComment(sid, text) → {ok}
 //   getTaskStatus(sid) → {sid, status, reply}
-// HTTP routes all live in helmsman-api (avoids /api/tasks route conflicts).
+// HTTP routes all live in deepkode-api (avoids /api/tasks route conflicts).
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 
-export const name = 'helmsman-tasks'
-// Core services only; optional collaborators (agentPresets, storage, worktree, KB) stay behind ctx.get().
-export const inject = ['agents', 'sessions', 'llm', 'sessionData', 'helmsmanBoard', 'helmsmanStorage']
+export const name = 'deepkode-tasks'
+export const inject = ['agents', 'sessions', 'agentPresets', 'deepkodeBoard', 'deepkodeStorage', 'deepkodeWorktree', 'deepkodeKb']
 
-export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', model: 'deepseek-v4-flash' } } = {}) {
+export function apply(ctx) {
   const { agents, sessions } = ctx
-  const board = ctx.get('helmsmanBoard')
-  const storage = ctx.get('helmsmanStorage')?.storage
-  const worktree = ctx.get('helmsmanWorktree')
+  const board = ctx.get('deepkodeBoard')
+  const storage = ctx.get('deepkodeStorage')?.storage
+  const worktree = ctx.get('deepkodeWorktree')
 
-  ctx.provide('helmsmanTasks', {
+  ctx.provide('deepkodeTasks', {
     /** Create a task: in-engine agents.create + first instruction (if sendBrief=false nothing is sent; wait for later input). Returns {sid, isolated}. */
-    async createTask({ cwd, brief, preset, project_id, card_id, sendBrief = true, internalize = false, modelSelection }) {
-      const selectedRoute = modelSelection ?? readProjectModel(project_id)
-      if (selectedRoute && !await modelIsConfigured(selectedRoute)) {
-        throw Object.assign(new Error('model is not configured'), { code: 'MODEL_NOT_CONFIGURED' })
-      }
+    async createTask({ cwd, brief, preset, project_id, card_id, sendBrief = true, internalize = false }) {
       const sid = SessionId(`task-${randomUUID().slice(0, 12)}`)
       const pid = project_id ?? 'default'
       // Task-level isolation: git repo → worktree (the agent runs in the isolation area and does not write the main workspace); non-git/failure falls back to the project directory
@@ -72,7 +67,7 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
       const { agent } = await agents.create({
         sessionId: sid,
         meta: { cwd: runCwd },
-        agentOptions: selectedRoute ?? defaultRoute,
+        agentOptions: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
         // Task-level assembly: preset mounting (native replacement for patch 3) + model-selection hook point
         setup: async (agentCtx) => {
           if (preset) {
@@ -81,12 +76,11 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
           }
         },
       })
-      if (selectedRoute) agent.model.select(selectedRoute)
       if (sendBrief && brief) {
         // Task-start assembly (D3-9): project knowledge-base hits + stable prefix → first prompt
         let promptText = brief
         try {
-          const kb = ctx.get('helmsmanKb')
+          const kb = ctx.get('deepkodeKb')
           if (kb?.assembleTaskPrompt && (project_id || card_id)) {
             // Assemble (including the hit list) and record kbHits in the projection (shown in the frontend brief tab)
             const assembled = await kb.assembleTaskPromptFull({
@@ -103,14 +97,14 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
             }
           }
         } catch (e) {
-          console.warn(`[helmsman-tasks] assembly failed (falling back to the raw brief):`, e?.message ?? e)
+          console.warn(`[deepkode-tasks] assembly failed (falling back to the raw brief):`, e?.message ?? e)
         }
         agent.followup(createUserMessage({
           content: [{ type: 'text', text: promptText }],
           source: { kind: 'user' },
         }))
       }
-      console.log(`[helmsman-tasks] created ${sid} cwd=${runCwd} project=${pid ?? '-'} card=${card_id ?? '-'}${isolated ? ' (ISOLATION FAILED)' : ''}${sendBrief ? '' : ' (waiting input)'}`)
+      console.log(`[deepkode-tasks] created ${sid} cwd=${runCwd} project=${pid ?? '-'} card=${card_id ?? '-'}${isolated ? ' (ISOLATION FAILED)' : ''}${sendBrief ? '' : ' (waiting input)'}`)
       return { sid, isolated, worktree: worktreeInfo }
     },
 
@@ -130,7 +124,7 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
         try {
           const resumed = await agents.resume({
             resumeSessionId: SessionId(sid),
-            agentOptions: defaultRoute,
+            agentOptions: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
           })
           agent = resumed?.agent
         } catch (e) {
@@ -147,16 +141,34 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
 
     /** Fork a session: copy the original session's history into a new session (continues independently without affecting the original). Returns {sid}. */
     async forkTask({ sid, project_id, card_id }) {
-      const live = agents.get(SessionId(sid))
-      if (live && !await sessions.flush(live.session)) throw new Error('could not flush parent session')
-      const parent = await ctx.sessionData.open(SessionId(sid), { mode: 'read' })
-      const last = (await parent.readEvents()).at(-1)
-      if (!last) throw new Error('cannot fork an empty session')
+      // The source session needs a live agent: historical sessions (not resumed after a restart) are resumed first
+      let srcAgent = agents.get(SessionId(sid))
+      if (!srcAgent) {
+        try {
+          const resumed = await agents.resume({
+            resumeSessionId: SessionId(sid),
+            agentOptions: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+          })
+          srcAgent = resumed?.agent
+        } catch (e) {
+          throw new Error(`task ${sid} not resumeable: ${e?.message ?? e}`)
+        }
+      }
+      if (!srcAgent?.session) throw new Error(`task ${sid} not live`)
+      const events = srcAgent.session.events
+      const seed = events.filter((ev) => ev.seq !== undefined || ev.seq0 !== undefined)
       const newSid = SessionId(`task-${randomUUID().slice(0, 12)}`)
       const pid = project_id ?? board?.projection?.sessionProject?.[sid] ?? 'default'
-      const child = await parent.fork(newSid, { at: last.seq, meta: { parentSession: parent.header.id } })
-      const { agent } = await agents.createFromData(child, { mode: 'create', agentOptions: defaultRoute })
-      const seed = await agent.session.readEvents()
+      const { agent } = await agents.create({
+        sessionId: newSid,
+        meta: {
+          cwd: srcAgent.session.header?.cwd ?? process.cwd(),
+          parentSession: srcAgent.session.id,
+          seedLength: seed.length,
+        },
+        seed,
+        agentOptions: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+      })
       // Fold the seed history into the projection (the board only folds live events; the seed has to be added manually)
       if (board) {
         board.registerSession(newSid, pid, card_id ?? '')
@@ -169,18 +181,18 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
         }
         if (storage && !card_id) storage.registerChat(newSid, pid)
       }
-      console.log(`[helmsman-tasks] forked ${sid} → ${newSid} (${seed.length} events)`)
+      console.log(`[deepkode-tasks] forked ${sid} → ${newSid} (${seed.length} events)`)
       return { sid: newSid }
     },
 
     /** Task status: if the agent is live, read the session log in real time; otherwise query the projection. */
-    async getTaskStatus(sid) {
+    getTaskStatus(sid) {
       const agent = agents.get(SessionId(sid))
       if (agent) {
         return {
           sid: agent.id,
           status: agent.status,
-          reply: extractAssistantText(await agent.session.readEvents()),
+          reply: extractAssistantText(agent.session.events),
         }
       }
       // Not live (e.g. after an engine restart) → query the projection
@@ -191,38 +203,9 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
       const t = cardId ? proj?.cards?.[cardId]?.executions?.[sid] : proj?.chats?.[sid]
       return { sid, status: t?.status ?? 'unknown', reply: extractTaskReply(t) }
     },
-
-    readProjectModel,
-    async saveProjectModel(pid, route) {
-      if (route && !await modelIsConfigured(route)) return false
-      storage.setConfig(pid, 'default_model', JSON.stringify(route))
-      return true
-    },
-
-    async selectModel(sid, { provider, model }) {
-      const invalid = (msg, code) => Object.assign(new Error(msg), { code })
-      if (typeof provider !== 'string' || typeof model !== 'string' || !provider || !model) throw invalid('provider and model required', 'MODEL_INVALID')
-      if (!await modelIsConfigured({ provider, model })) throw invalid('model is not configured', 'MODEL_NOT_CONFIGURED')
-      const agent = agents.get(SessionId(sid))
-      if (!agent) throw invalid('session is not live', 'SESSION_NOT_LIVE')
-      agent.model.select({ provider, model })
-      const selected = agent.model.current()
-      // Never report a switch unless the agent's own selection reader agrees.
-      if (!selected || selected.provider !== provider || selected.model !== model) throw invalid('model selection failed', 'MODEL_SELECT_FAILED')
-      return selected
-    },
   })
 
-  function readProjectModel(pid) {
-    if (!pid) return null
-    try { return JSON.parse(storage?.getConfig(pid, 'default_model') ?? 'null') } catch { return null }
-  }
-
-  async function modelIsConfigured({ provider, model }) {
-    try { return await ctx.llm.isModelInCatalog(provider, model) } catch { return false }
-  }
-
-  console.log('[helmsman-tasks] orchestration service provided: helmsmanTasks')
+  console.log('[deepkode-tasks] orchestration service provided: deepkodeTasks')
 }
 
 /** Extract the last assistant text from the session log. */

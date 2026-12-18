@@ -8,8 +8,8 @@ import { tmpdir } from 'node:os'
 import { join, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import net from 'node:net'
-import { newTaskState, foldTask, newProjection, ensureProject, ensureCard, registerSession, foldSession } from '../helmsman-projection.js'
-import { writeCredential } from '../helmsman-auth.js'
+import { newTaskState, foldTask, newProjection, ensureProject, ensureCard, registerSession, foldSession } from '../deepkode-projection.js'
+import { writeCredential } from '../deepkode-auth.js'
 
 const DSH = join(dirname(fileURLToPath(import.meta.url)), '..')
 const PASSWORD = 'correct horse battery staple'
@@ -162,7 +162,7 @@ test('projection: provider hint survives replay merge but is never JSON-serializ
   foldTask(src, ev(1, 10, 'request/context', { provider: 'deepseek-official', model: 'deepseek-v4-flash' }))
   foldTask(src, ev(2, 20, 'turn/start', { turn: 1 }))
   const dst = newTaskState('s-merge')
-  Object.assign(dst, src) // mirrors helmsman-persist startup merge
+  Object.assign(dst, src) // mirrors deepkode-persist startup merge
   foldTask(dst, ev(3, 30, 'turn/end', { turn: 1, reason: { kind: 'error', error: { code: 'AUTH', status: 401, message: RAW_MESSAGE_MARKER } } }))
   assert.equal(dst.diagnostics.entries.at(-1).message, AUTH_MESSAGE)
   assert.ok(!JSON.stringify(dst).includes('deepseek-official'))
@@ -217,12 +217,12 @@ async function boot(port) {
     cwd: DSH,
     env: {
       ...process.env,
-      HELMSMAN_PORT: String(port),
-      HELMSMAN_DB: join(tmp, `db-${port}.sqlite`),
-      HELMSMAN_SESSIONS_ROOT: sessionsRoot,
-      HELMSMAN_AUTH_FILE: authFile,
-      HELMSMAN_FS_ROOTS: roots,
-      HELMSMAN_WEB_DIST: join(tmp, 'nodist'),
+      DEEPKODE_PORT: String(port),
+      DEEPKODE_DB: join(tmp, `db-${port}.sqlite`),
+      DEEPKODE_SESSIONS_ROOT: sessionsRoot,
+      DEEPKODE_AUTH_FILE: authFile,
+      DEEPKODE_FS_ROOTS: roots,
+      DEEPKODE_WEB_DIST: join(tmp, 'nodist'),
     },
     stdio: ['pipe', 'pipe', 'pipe'], // open stdin: the launcher exits on stdin EOF
   })

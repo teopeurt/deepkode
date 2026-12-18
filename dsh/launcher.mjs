@@ -3,13 +3,13 @@
 import { existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 
-const requested = process.env.HELMSMAN_CORDIS ?? process.argv[2]
+const requested = process.env.DEEPKODE_CORDIS ?? process.argv[2]
 const defaultConfig = resolve(import.meta.dirname, 'cordis.yml')
 if (!requested || requested === 'cordis.yml' || resolve(requested) === defaultConfig) {
-  await import('./rc3/helmsman-rc3.mjs')
+  await import('./rc3/deepkode-rc3.mjs')
 } else {
   const { boot, installFailLoud, loadLayeredEnv, resolveConfigPath } = await import('@deepseek-ai/dsh-app-boot')
-  const name = 'helmsman'
+  const name = 'deepkode'
   installFailLoud(name)
   loadLayeredEnv(name)
   const configPath = resolveConfigPath(requested === '--legacy' ? defaultConfig : requested, undefined)

@@ -24,7 +24,7 @@ export function Statusbar() {
       <footer id="statusbar">
         <div className="sb-left">
           <span className={'dot' + (conn === 'online' ? ' ok' : conn === 'reconnect' ? ' warn' : '')} />
-          <span>Helmsman · Workspace</span>
+          <span>Deepkode · Workspace</span>
         </div>
         <div className="spacer" />
         <div className="sb-right">
@@ -53,7 +53,7 @@ export function Statusbar() {
     <footer id="statusbar">
       <div className="sb-left">
         <span className={'dot' + (conn === 'online' ? ' ok' : conn === 'reconnect' ? ' warn' : '')} />
-        <span>Helmsman · {proj?.path ?? pid}</span>
+        <span>Deepkode · {proj?.path ?? pid}</span>
       </div>
       <div className="spacer" />
       <div className="sb-right">

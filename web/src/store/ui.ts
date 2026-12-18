@@ -47,20 +47,20 @@ export const useUi = create<UiState>((set, get) => ({
   openId: null,
   tab: 'comments',
   sessionId: null,
-  sideOpen: (() => { try { return localStorage.getItem('helmsman-side') !== '0'; } catch { return true; } })(),
+  sideOpen: (() => { try { return localStorage.getItem('deepkode-side') !== '0'; } catch { return true; } })(),
   sideQ: '',
   settingsOpen: false,
   newTaskOpen: false,
   dirOpen: false,
   pendingProjects: (() => {
-    try { return JSON.parse(localStorage.getItem('helmsman-pending') || '{}'); } catch { return {}; }
+    try { return JSON.parse(localStorage.getItem('deepkode-pending') || '{}'); } catch { return {}; }
   })(),
   toasts: [],
 
   setRoute: (p) => set((s) => ({ ...s, ...p })),
   toggleSide: () => {
     const v = !get().sideOpen;
-    try { localStorage.setItem('helmsman-side', v ? '1' : '0'); } catch { /* ignore */ }
+    try { localStorage.setItem('deepkode-side', v ? '1' : '0'); } catch { /* ignore */ }
     set({ sideOpen: v });
   },
   setSideQ: (q) => set({ sideQ: q }),
@@ -69,13 +69,13 @@ export const useUi = create<UiState>((set, get) => ({
   setDirOpen: (v) => set({ dirOpen: v }),
   addPendingProject: (id, name, path) => set((s) => {
     const pendingProjects = { ...s.pendingProjects, [id]: { id, name, path } };
-    try { localStorage.setItem('helmsman-pending', JSON.stringify(pendingProjects)); } catch { /* ignore */ }
+    try { localStorage.setItem('deepkode-pending', JSON.stringify(pendingProjects)); } catch { /* ignore */ }
     return { pendingProjects };
   }),
   removePendingProject: (id) => set((s) => {
     const pendingProjects = { ...s.pendingProjects };
     delete pendingProjects[id];
-    try { localStorage.setItem('helmsman-pending', JSON.stringify(pendingProjects)); } catch { /* ignore */ }
+    try { localStorage.setItem('deepkode-pending', JSON.stringify(pendingProjects)); } catch { /* ignore */ }
     return { pendingProjects };
   }),
   openDetail: (sid, tab) => set({ openId: sid, tab: tab || 'comments' }),

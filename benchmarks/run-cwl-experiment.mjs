@@ -1,4 +1,4 @@
-// Helmsman CWL comparison experiment (paper-grade validation data)
+// Deepkode CWL comparison experiment (paper-grade validation data)
 // Usage: node benchmarks/run-cwl-experiment.mjs <group> [tasksFile] [budgetTokens]
 //   group: baseline | summary | cwl
 //   baseline = no management (engine default, no eviction)

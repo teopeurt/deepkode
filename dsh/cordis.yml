@@ -1,4 +1,4 @@
-# helmsman — dsh engine composition (granular spine + ACP control channel)
+# deepkode — dsh engine composition (granular spine + ACP control channel)
 # Observation channel: tailing the JSONL session logs (.sessions/) —— model-visible ⟺ logged is the authoritative event source.
 # No session-query: an architectural decision (see architecture-v1.md §2.1); the demo bundle's derived index is not used.
 
@@ -46,7 +46,7 @@
   config:
     timeoutMs: 60000
 
-# Spine bundle: no pre-built agents (ACP creates one per session/new); the persona is the helmsman identity.
+# Spine bundle: no pre-built agents (ACP creates one per session/new); the persona is the deepkode identity.
 - id: agent-spine
   name: '@deepseek-ai/dsh-agent-spine-demo'
   config:
@@ -54,7 +54,7 @@
     workspaceContext:
       maxBytes: 65536
     persona: |
-      You are Helmsman, a coding assistant powered by the {{model}} model. Your working directory is {{cwd}}.
+      You are Deepkode, a coding assistant powered by the {{model}} model. Your working directory is {{cwd}}.
 
       You execute one task per session; the task brief arrives as the first user message and is authoritative. Verify your work by running code or tests. Keep answers brief and factual. When a task depends on project knowledge you lack, say so instead of guessing.
 
@@ -62,8 +62,8 @@
 - id: persistence
   name: '@deepseek-ai/dsh-session-persistence-jsonl'
   config:
-    root: !!js "process.env.HELMSMAN_SESSIONS_ROOT ?? './.sessions'"
-    compression: !!js "process.env.HELMSMAN_COMPRESSION ?? 'none'"
+    root: !!js "process.env.DEEPKODE_SESSIONS_ROOT ?? './.sessions'"
+    compression: !!js "process.env.DEEPKODE_COMPRESSION ?? 'none'"
 
 - id: checkpoint-policy
   name: '@deepseek-ai/dsh-session-checkpoint-policy'
@@ -148,14 +148,14 @@
 - id: fs-sandbox
   name: '@deepseek-ai/dsh-fs-sandbox'
   config:
-    cwd: !!js "process.env.HELMSMAN_WORKSPACE ?? process.cwd()"
+    cwd: !!js "process.env.DEEPKODE_WORKSPACE ?? process.cwd()"
 
 - id: tool-fs
   name: '@deepseek-ai/dsh-tool-fs'
 
 
 # Command-level allowlist (P1): the tool-approval seam —— when the guard preset matches a dangerous command and returns ask,
-# it is routed via the approval/request waterfall to the dsh-acp bridge → ACP requestPermission → the Helmsman approval queue.
+# it is routed via the approval/request waterfall to the dsh-acp bridge → ACP requestPermission → the Deepkode approval queue.
 # Without an answerer it fails closed (the command is rejected, never silently allowed).
 - id: approval
   name: '@deepseek-ai/dsh-user-approval'
@@ -175,12 +175,12 @@
       - path: !!js "process.cwd() + '/agent-presets'"
         trust: system
 
-# [helmsman] In-session model switching (engine-ecosystem plugin): on agent/inbox/claimed, read the shared file's
+# [deepkode] In-session model switching (engine-ecosystem plugin): on agent/inbox/claimed, read the shared file's
 # the selected model → installModelSelection attaches it to the agent's request routing (takes effect next turn).
 - id: model-select
   name: ./model-select.js
 
-# ── Plugin migration: in-engine HTTP gateway + Helmsman business plugins (zero ACP patches) ──
+# ── Plugin migration: in-engine HTTP gateway + Deepkode business plugins (zero ACP patches) ──
 # v1's server-ts (separate process + ACP client) has been moved into the engine process and retired/deleted;
 # its history is kept on the archive/v1-acp-client branch + the v1-acp-client tag.
 
@@ -189,45 +189,45 @@
   name: '@deepseek-ai/dsh-host-webserver'
   config:
     host: 127.0.0.1
-    port: !!js "Number(process.env.HELMSMAN_PORT ?? 3081)"
+    port: !!js "Number(process.env.DEEPKODE_PORT ?? 3081)"
 
 # Authentication gate: wraps the webserver's route/upgrade/fallback lookup, so it MUST be declared right after the webserver
 # and before every plugin that registers routes. Fails closed without a credential (run `node auth-setup.mjs`).
-- id: helmsman-auth
-  name: ./helmsman-auth.js
+- id: deepkode-auth
+  name: ./deepkode-auth.js
 
 # Static SPA host for a built web/dist (same origin as /api). No-op when web/dist does not exist.
-- id: helmsman-static
-  name: ./helmsman-static.js
+- id: deepkode-static
+  name: ./deepkode-static.js
 
 # Task orchestration: create tasks (agents.create) / drive via comments (followup) / status (session-log projection).
-- id: helmsman-tasks
-  name: ./helmsman-tasks.js
+- id: deepkode-tasks
+  name: ./deepkode-tasks.js
 
 # Acceptance gate: task Done → run the acceptance command + capture git evidence → suspend for an acceptance approval (delivery) or merge directly.
-- id: helmsman-acceptance
-  name: ./helmsman-acceptance.js
+- id: deepkode-acceptance
+  name: ./deepkode-acceptance.js
 
 # Approval channel: approval/request waterfall answerer (guard intercepts → queue → HTTP decision).
-- id: helmsman-approval
-  name: ./helmsman-approval.js
+- id: deepkode-approval
+  name: ./deepkode-approval.js
 
 # Knowledge base: capture / retrieval / distillation (distill is driven directly by in-engine agents).
-- id: helmsman-kb
-  name: ./helmsman-kb.js
+- id: deepkode-kb
+  name: ./deepkode-kb.js
 
 # Task-level worktree isolation: prepare/merge/discard.
-- id: helmsman-worktree
-  name: ./helmsman-worktree.js
+- id: deepkode-worktree
+  name: ./deepkode-worktree.js
 
 # Observation projection (the projection owner): live session/event folding → board state.
-- id: helmsman-board
-  name: ./helmsman-board.js
+- id: deepkode-board
+  name: ./deepkode-board.js
 
 # Persistence: SQLite metadata (projects/cards/settings/KB/profiles/policies) + projection rebuild at startup (JSONL replay).
-- id: helmsman-persist
-  name: ./helmsman-persist.js
+- id: deepkode-persist
+  name: ./deepkode-persist.js
 
 # Business API: projects/cards/chats routes (reads the projection, compatible with the frontend contract).
-- id: helmsman-api
-  name: ./helmsman-api.js
+- id: deepkode-api
+  name: ./deepkode-api.js

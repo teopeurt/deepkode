@@ -1,6 +1,6 @@
 # CWL Structured Eviction — Experiment Report (Round 2: real-pressure comparison)
 
-> Date: 2026-09 | Paradigm: arXiv:2606.11213 | In-house: standalone plugin `dsh-cwl` (consumed by Helmsman as a dependency)
+> Date: 2026-09 | Paradigm: arXiv:2606.11213 | In-house: standalone plugin `dsh-cwl` (consumed by Deepkode as a dependency)
 > Round 1 conclusion (hard-pressing eviction on short tasks is harmful) → methodology fix: **real pressure from multi-round conversation** + graduated eviction
 
 ## Methodology fix (the key point)

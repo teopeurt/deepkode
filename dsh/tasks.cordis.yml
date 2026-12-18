@@ -1,4 +1,4 @@
-# helmsman — dsh engine composition (granular spine + ACP control channel)
+# deepkode — dsh engine composition (granular spine + ACP control channel)
 # Observation channel: tailing the JSONL session logs (.sessions/) —— model-visible ⟺ logged is the authoritative event source.
 # No session-query: an architectural decision (see architecture-v1.md §2.1); the demo bundle's derived index is not used.
 
@@ -29,7 +29,7 @@
   config:
     timeoutMs: 60000
 
-# Spine bundle: no pre-built agents (ACP creates one per session/new); the persona is the helmsman identity.
+# Spine bundle: no pre-built agents (ACP creates one per session/new); the persona is the deepkode identity.
 - id: agent-spine
   name: '@deepseek-ai/dsh-agent-spine-demo'
   config:
@@ -37,7 +37,7 @@
     workspaceContext:
       maxBytes: 65536
     persona: |
-      You are Helmsman, a coding assistant powered by the {{model}} model. Your working directory is {{cwd}}.
+      You are Deepkode, a coding assistant powered by the {{model}} model. Your working directory is {{cwd}}.
 
       You execute one task per session; the task brief arrives as the first user message and is authoritative. Verify your work by running code or tests. Keep answers brief and factual. When a task depends on project knowledge you lack, say so instead of guessing.
 
@@ -45,8 +45,8 @@
 - id: persistence
   name: '@deepseek-ai/dsh-session-persistence-jsonl'
   config:
-    root: !!js "process.env.HELMSMAN_SESSIONS_ROOT ?? './.sessions'"
-    compression: !!js "process.env.HELMSMAN_COMPRESSION ?? 'none'"
+    root: !!js "process.env.DEEPKODE_SESSIONS_ROOT ?? './.sessions'"
+    compression: !!js "process.env.DEEPKODE_COMPRESSION ?? 'none'"
 
 - id: checkpoint-policy
   name: '@deepseek-ai/dsh-session-checkpoint-policy'
@@ -127,14 +127,14 @@
 - id: fs-sandbox
   name: '@deepseek-ai/dsh-fs-sandbox'
   config:
-    cwd: !!js "process.env.HELMSMAN_WORKSPACE ?? process.cwd()"
+    cwd: !!js "process.env.DEEPKODE_WORKSPACE ?? process.cwd()"
 
 - id: tool-fs
   name: '@deepseek-ai/dsh-tool-fs'
 
 
 # Command-level allowlist (P1): the tool-approval seam —— when the guard preset matches a dangerous command and returns ask,
-# it is routed via the approval/request waterfall to the dsh-acp bridge → ACP requestPermission → the Helmsman approval queue.
+# it is routed via the approval/request waterfall to the dsh-acp bridge → ACP requestPermission → the Deepkode approval queue.
 # Without an answerer it fails closed (the command is rejected, never silently allowed).
 - id: approval
   name: '@deepseek-ai/dsh-user-approval'
@@ -165,5 +165,5 @@
     host: 127.0.0.1
     port: 3083
 
-- id: helmsman-tasks
-  name: ./helmsman-tasks.js
+- id: deepkode-tasks
+  name: ./deepkode-tasks.js

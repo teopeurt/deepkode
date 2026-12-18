@@ -495,7 +495,7 @@ export const useProjection = create<ProjectionState>((set, get) => ({
       set((s) => ({ revision: s.revision + 1 }));
       // The chat became a card: refresh the project (card list) + clear the chat summary
       const pid = Object.keys(get().chatList).find((k) => get().chats[k]?.[sid]);
-      await get().loadProject(pid || 'helmsman');
+      await get().loadProject(pid || 'deepkode');
       return r.card_id;
     } catch (e) {
       set({ error: e instanceof Error ? e.message : String(e) });
