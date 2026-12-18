@@ -8,6 +8,7 @@ import { ThemePicker } from '../ThemePicker';
 import { useUi } from '../../store/ui';
 import {
   listProfiles, setDefaultProfile, createProfile, deleteProfile, profileSummary,
+  listModels, type ModelSelection,
   MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL,
   type Profile,
 } from '../../api/client';
@@ -176,12 +177,136 @@ function PresetTab({ pid }: { pid: string | null }) {
   );
 }
 
+type KeyProvider = { id: string; label: string };
+
+function ProviderCredentials({ onSaved }: { onSaved: () => void }) {
+  const [providers, setProviders] = useState<KeyProvider[]>([]);
+  const [selected, setSelected] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const request = new AbortController();
+    void fetch('/api/provider-credentials', { signal: request.signal }).then(async (r) => {
+      if (!r.ok) throw new Error();
+      const { providers } = await r.json() as { providers: KeyProvider[] };
+      if (!request.signal.aborted) { setProviders(providers); setSelected(providers[0]?.id ?? ''); }
+    }).catch(() => { if (!request.signal.aborted) setError('Could not load credential providers.'); });
+    return () => request.abort();
+  }, []);
+  const provider = providers.find((p) => p.id === selected);
+  if (error) return <p role="alert">{error}</p>;
+  if (!provider) return <p role="status">Loading providers…</p>;
+  return (
+    <>
+      <SettingRow label="API key provider">
+        <select aria-label="API key provider" value={selected} onChange={(e) => setSelected(e.target.value)}>
+          {providers.map((p) => <option key={p.id} value={p.id}>{p.label}</option>)}
+        </select>
+      </SettingRow>
+      <ProviderCredential key={provider.id} provider={provider} onSaved={onSaved} />
+    </>
+  );
+}
+
+function ProviderCredential({ provider, onSaved }: { provider: KeyProvider; onSaved: () => void }) {
+  const endpoint = `/api/provider-credentials/${encodeURIComponent(provider.id)}`;
+  const [configured, setConfigured] = useState<boolean | null>(null);
+  const [key, setKey] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const request = new AbortController();
+    void fetch(endpoint, { signal: request.signal }).then(async (r) => {
+      if (!r.ok) throw new Error();
+      const { configured } = await r.json();
+      if (!request.signal.aborted) setConfigured(configured === true);
+    }).catch(() => { if (!request.signal.aborted) setError('Could not read the key status.'); });
+    return () => request.abort();
+  }, [endpoint]);
+  const save = async () => {
+    setBusy(true); setNotice(''); setError('');
+    try {
+      const r = await fetch(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ apiKey: key.trim() }) });
+      if (!r.ok) throw new Error(r.status === 400 ? 'Enter a valid API key without spaces.' : 'Could not save the key.');
+      const result = await r.json();
+      setConfigured(result.configured === true); setKey('');
+      setNotice('Key saved. It will be used on the next request.');
+      onSaved();
+    } catch (e) { setError(e instanceof Error ? e.message : 'Could not save the key.'); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div className="field">
+      <label htmlFor="settings-provider-key">{provider.label} API key {configured === null ? '' : configured ? '· Configured' : '· Not configured'}</label>
+      <input id="settings-provider-key" type="password" autoComplete="off" spellCheck={false} value={key} maxLength={512} onChange={(e) => setKey(e.target.value)} disabled={busy} />
+      <Button mini variant="primary" disabled={busy || !key.trim()} onClick={() => void save()}>{busy ? 'Saving…' : `Save ${provider.label} key`}</Button>
+      {notice && <p role="status">{notice}</p>}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  );
+}
+
+function ModelSettings({ pid, catalogRevision }: { pid: string; catalogRevision: number }) {
+  const endpoint = `/api/projects/${encodeURIComponent(pid)}/default-model`;
+  const [models, setModels] = useState<ModelSelection[]>([]);
+  const [saved, setSaved] = useState('');
+  const [draft, setDraft] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const keyOf = (route: ModelSelection | null) => route ? JSON.stringify(route) : '';
+  useEffect(() => {
+    let active = true;
+    setLoading(true); setLoaded(false); setError('');
+    void Promise.all([listModels(), fetch(endpoint).then(async (r) => {
+      if (!r.ok) throw new Error('Could not load the project default.');
+      return (await r.json()) as { selected: ModelSelection | null };
+    })]).then(([catalog, current]) => {
+      if (!active) return;
+      setModels(catalog); setSaved(keyOf(current.selected)); setDraft(keyOf(current.selected)); setLoaded(true);
+    }).catch(() => { if (active) setError('Could not load model settings.'); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [endpoint, attempt, catalogRevision]);
+  const unavailable = !!draft && !models.some((m) => keyOf(m) === draft);
+  const save = async () => {
+    setSaving(true); setNotice(''); setError('');
+    try {
+      const r = await fetch(endpoint, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ selected: draft ? JSON.parse(draft) : null }) });
+      if (!r.ok) throw new Error(r.status === 400 ? 'That model is no longer available. Reload the model list and try again.' : 'Could not save the project default.');
+      const { selected } = await r.json() as { selected: ModelSelection | null };
+      setSaved(keyOf(selected)); setDraft(keyOf(selected)); setNotice('Project default saved.');
+    } catch (e) { setError(e instanceof Error ? e.message : 'Could not save the project default.'); }
+    finally { setSaving(false); }
+  };
+  return (
+    <>
+      <SettingRow label="Default model for this project" desc="Used for new chats and task runs. An explicit chat choice takes priority; existing sessions are unchanged.">
+        <select aria-label="Default model for this project" value={draft} disabled={!loaded || saving} onChange={(e) => { setDraft(e.target.value); setNotice(''); }}>
+          <option value="">Use server default</option>
+          {unavailable && <option value={draft} disabled>Saved model unavailable</option>}
+          {models.map((m) => <option key={keyOf(m)} value={keyOf(m)}>{m.provider} / {m.model}</option>)}
+        </select>
+      </SettingRow>
+      {loading && <p role="status">Loading models…</p>}
+      {loaded && models.length === 0 && <p>No models are available from the configured providers.</p>}
+      {error && <p role="alert">{error} <Button mini variant="ghost" onClick={() => setAttempt((n) => n + 1)}>Reload models</Button></p>}
+      {notice && <p role="status">{notice}</p>}
+      <Button mini variant="primary" disabled={!loaded || saving || draft === saved || unavailable} onClick={() => void save()}>{saving ? 'Saving…' : 'Save default model'}</Button>
+    </>
+  );
+}
+
 export function SettingsModal() {
   const open = useUi((s) => s.settingsOpen);
   const setOpen = useUi((s) => s.setSettingsOpen);
   const pid = useUi((s) => s.pid);
   const toast = useUi((s) => s.toast);
   const [tab, setTab] = useState<TabId>('general');
+  const [catalogRevision, setCatalogRevision] = useState(0);
 
   const body = (() => {
     if (tab === 'general') return (
@@ -196,15 +321,10 @@ export function SettingsModal() {
       </>
     );
     if (tab === 'presets') return <PresetTab pid={pid} />;
-    if (tab === 'model') return (
+    if (tab === 'model') return open && (
       <>
-        <SettingRow label="Default tiering" desc="Hard turns are upgraded to pro automatically (§6.3 · target contract)">
-          <select defaultValue="auto"><option>flash</option><option>auto</option><option>pro</option></select>
-        </SettingRow>
-        <SettingRow label="Upgrade threshold" desc="Upgrade the remaining turns after ≥ N failure signals">
-          <input type="number" defaultValue={3} min={1} max={10} />
-        </SettingRow>
-        <SettingRow label="Price table (peak/off-peak)" desc="Peak (Beijing 9-12/14-18) Flash input ¥3 / output ¥9 / cache hit ¥0.1 · off-peak half price (per M tokens)" />
+        <ProviderCredentials onSaved={() => setCatalogRevision((n) => n + 1)} />
+        {pid ? <ModelSettings key={pid} pid={pid} catalogRevision={catalogRevision} /> : <p>Open a project to set its default model.</p>}
       </>
     );
     if (tab === 'plugins') return (

@@ -453,8 +453,10 @@ export interface ChatSummary {
 }
 
 /** POST /api/projects/:pid/chats —— create a standalone chat (not attached to a card) */
-export async function createChat(pid: string): Promise<{ session_id: string }> {
-  const res = await fetch(BASE + '/projects/' + encodeURIComponent(pid) + '/chats', { method: 'POST' });
+export async function createChat(pid: string, modelSelection?: ModelSelection): Promise<{ session_id: string }> {
+  const res = await fetch(BASE + '/projects/' + encodeURIComponent(pid) + '/chats', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modelSelection }),
+  });
   if (!res.ok) throw new Error(`${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
   return (await res.json()) as { session_id: string };
 }
@@ -539,4 +541,85 @@ export async function saveChatToKb(sid: string, title?: string): Promise<{ note_
   });
   if (!res.ok) throw new Error(`${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
   return (await res.json()) as { note_id: string };
+}
+
+// ---------- Per-session model selection (server-backed; no optimistic client state) ----------
+// Contract:
+//   GET  /api/models                  -> { models: [{ provider, model }] }
+//   GET  /api/sessions/:sid/model     -> { selected: { provider, model } | null }
+//   PUT  /api/sessions/:sid/model     -> { selected: { provider, model } }
+//   Errors: 404 unknown session, 400 unsupported model, 409 session not live.
+
+export interface ModelSelection {
+  provider: string;
+  model: string;
+}
+
+export interface ModelOption extends ModelSelection {}
+
+/** HTTP error carrying the status so callers can distinguish 404 / 400 / 409. */
+export class ApiRequestError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+  }
+}
+
+function isModelSelection(value: unknown): value is ModelSelection {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.provider === 'string' && v.provider.length > 0
+    && typeof v.model === 'string' && v.model.length > 0;
+}
+
+async function responseError(res: Response): Promise<ApiRequestError> {
+  let detail = res.statusText || 'Request failed';
+  try {
+    const body = await res.text();
+    if (body) detail = body.slice(0, 200);
+  } catch { /* ignore */ }
+  return new ApiRequestError(res.status, detail);
+}
+
+/** GET /api/models —— available provider/model routes */
+export async function listModels(): Promise<ModelOption[]> {
+  const res = await fetch(BASE + '/models', { headers: { Accept: 'application/json' } });
+  if (!res.ok) throw await responseError(res);
+  const data = (await res.json()) as { models?: unknown };
+  if (!Array.isArray(data?.models)) throw new ApiRequestError(500, 'Invalid model list response');
+  const seen = new Set<string>();
+  const out: ModelOption[] = [];
+  for (const item of data.models) {
+    if (!isModelSelection(item)) continue;
+    const key = item.provider + '\u0000' + item.model;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ provider: item.provider, model: item.model });
+  }
+  return out;
+}
+
+/** GET /api/sessions/:sid/model —— the session's confirmed selection (null when none was chosen) */
+export async function getSessionModel(sid: string): Promise<ModelSelection | null> {
+  const res = await fetch(BASE + '/sessions/' + encodeURIComponent(sid) + '/model', { headers: { Accept: 'application/json' } });
+  if (!res.ok) throw await responseError(res);
+  const data = (await res.json()) as { selected?: unknown };
+  if (data?.selected === null || data?.selected === undefined) return null;
+  if (!isModelSelection(data.selected)) throw new ApiRequestError(500, 'Invalid session model response');
+  return { provider: data.selected.provider, model: data.selected.model };
+}
+
+/** PUT /api/sessions/:sid/model —— commit a selection; resolves with the server-confirmed selection */
+export async function putSessionModel(sid: string, selection: ModelSelection): Promise<ModelSelection> {
+  const res = await fetch(BASE + '/sessions/' + encodeURIComponent(sid) + '/model', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ provider: selection.provider, model: selection.model }),
+  });
+  if (!res.ok) throw await responseError(res);
+  const data = (await res.json()) as { selected?: unknown };
+  if (!isModelSelection(data?.selected)) throw new ApiRequestError(500, 'Invalid session model response');
+  return { provider: data.selected.provider, model: data.selected.model };
 }

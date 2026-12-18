@@ -6,6 +6,73 @@
 
 export const MAX_ACTIVITIES = 200
 export const MAX_COMMENTS = 200
+export const MAX_DIAGNOSTICS = 100
+
+// Session Log diagnostics: strict allowlist derived from canonical turn/start and turn/end events only.
+// Never copy provider/model identifiers or raw provider error payloads into the projection.
+const GENERIC_DIAGNOSTIC_MESSAGE = 'The task failed during this turn.'
+const FAILURE_MESSAGES = Object.freeze({
+  'deepseek-official': Object.freeze({
+    AUTH: 'DeepSeek rejected the configured API key',
+    MISSING_CREDENTIAL: 'DeepSeek API key is not configured',
+    INVALID_CREDENTIAL: 'DeepSeek API key is malformed',
+  }),
+})
+const KNOWN_FAILURE_CODES = new Set([
+  'AUTH', 'QUOTA', 'RATE_LIMIT', 'CONTEXT_WINDOW_EXCEEDED', 'INVALID_REQUEST', 'SERVER',
+  'REQUEST_EXTENSION', 'TRANSPORT', 'ABORTED', 'TIMEOUT', 'STREAM_CLOSED', 'MALFORMED_RESPONSE',
+  'EMPTY_RESPONSE', 'MISSING_CREDENTIAL', 'INVALID_CREDENTIAL', 'UNKNOWN',
+])
+// Internal per-task provider hint: a symbol key is copied by Object.assign during startup replay merge,
+// yet JSON serialization (REST responses) ignores it, so raw provider identifiers never leave the server.
+const PROVIDER_HINT = Symbol('helmsman.provider')
+
+function ensureDiagnostics(t) {
+  if (!t.diagnostics || !Array.isArray(t.diagnostics.entries)) {
+    t.diagnostics = { entries: [], truncated: false }
+  } else if (typeof t.diagnostics.truncated !== 'boolean') {
+    t.diagnostics.truncated = false
+  }
+  return t.diagnostics
+}
+
+function pushDiagnostic(t, entry) {
+  const d = ensureDiagnostics(t)
+  // Sequence dedup: replaying an event (live+persisted overlap) must not add another row.
+  if (d.entries.some((e) => e && e.seq === entry.seq)) return
+  // Canonical terminal per turn: duplicated finish/terminal events cannot create two error rows.
+  if (entry.kind !== 'started' && d.entries.some((e) => e && e.turn === entry.turn && e.kind !== 'started')) return
+  d.entries.push(entry)
+  const overflow = d.entries.length - MAX_DIAGNOSTICS
+  if (overflow > 0) {
+    d.entries.splice(0, overflow)
+    d.truncated = true
+  }
+}
+
+/** Safe failure details: bounded status, allowlisted code, locally mapped explanation (never raw message/provider/model). */
+function diagnosticFailureDetails(t, reason) {
+  const err = reason?.kind === 'error' && reason.error && typeof reason.error === 'object' ? reason.error : null
+  const rawCode = err && typeof err.code === 'string' ? err.code : ''
+  const rawStatus = err && typeof err.status === 'number' ? err.status : undefined
+  const status = Number.isInteger(rawStatus) && rawStatus >= 100 && rawStatus <= 599 ? rawStatus : undefined
+  const deepseek = t[PROVIDER_HINT] === 'deepseek-official'
+  let message = GENERIC_DIAGNOSTIC_MESSAGE
+  let code
+  if (deepseek && (rawCode === 'AUTH' || status === 401 || status === 403)) {
+    code = 'AUTH'
+    message = FAILURE_MESSAGES['deepseek-official'].AUTH
+  } else if (deepseek && (rawCode === 'MISSING_CREDENTIAL' || rawCode === 'INVALID_CREDENTIAL')) {
+    code = rawCode
+    message = FAILURE_MESSAGES['deepseek-official'][rawCode]
+  } else if (err) {
+    code = KNOWN_FAILURE_CODES.has(rawCode) || /^HTTP_\d{3}$/.test(rawCode) ? rawCode : 'UNKNOWN'
+  }
+  const out = { message }
+  if (status !== undefined) out.status = status
+  if (code !== undefined) out.code = code
+  return out
+}
 
 export function newTaskState(sid) {
   return {
@@ -22,6 +89,7 @@ export function newTaskState(sid) {
     waiting: null,
     preset: null,
     current_turn: 0,
+    diagnostics: { entries: [], truncated: false },
   }
 }
 
@@ -132,6 +200,7 @@ export function foldTask(t, ev) {
   const seq = (typeof ev.seq === 'number' ? ev.seq : typeof ev.seq0 === 'number' ? ev.seq0 : 0)
   const time = (typeof ev.time === 'number' ? ev.time : typeof ev.time0 === 'number' ? ev.time0 : 0)
   if (seq > t.last_seq) t.last_seq = seq
+  ensureDiagnostics(t)
   const data = ev.data
 
   switch (ty) {
@@ -141,17 +210,24 @@ export function foldTask(t, ev) {
       t.turns += 1
       const tn = data && typeof data.turn === 'number' ? data.turn : t.turns
       t.current_turn = tn
+      pushDiagnostic(t, { seq, at: time, turn: tn, kind: 'started' })
       break
     }
     case 'step/start':
       t.steps += 1
       break
     case 'turn/end': {
+      const reason = data?.reason
+      const rawKind = typeof reason?.kind === 'string' ? reason.kind : 'completed'
+      const endKind = rawKind === 'completed' ? 'completed' : rawKind === 'cancelled' || rawKind === 'aborted' ? 'cancelled' : 'failed'
+      const tn = data && typeof data.turn === 'number' ? data.turn : t.current_turn
+      const entry = { seq, at: time, turn: tn, kind: endKind }
+      if (endKind === 'failed') Object.assign(entry, diagnosticFailureDetails(t, reason))
+      pushDiagnostic(t, entry)
       // waiting non-null = task is paused awaiting a reply (plan/acceptance): this turn ended but the task is not finished, keep the waiting state
       if (t.waiting !== null) break
       if (t.status === 'Running' || t.status === 'Pending') {
-        const reason = data?.reason
-        const kind = typeof reason?.kind === 'string' ? reason.kind : 'completed'
+        const kind = rawKind
         t.status = kind === 'completed' ? 'Done' : kind === 'cancelled' ? 'Cancelled' : 'Failed'
         t.finished_at = time
       }
@@ -163,6 +239,8 @@ export function foldTask(t, ev) {
       break
     }
     case 'request/context': {
+      // Provider is kept only as a symbol-keyed in-memory hint for the frozen failure mapping; never serialized.
+      if (data && typeof data.provider === 'string') t[PROVIDER_HINT] = data.provider
       const model = data && typeof data.model === 'string' ? data.model : undefined
       if (model) t.model = model
       break

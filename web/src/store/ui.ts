@@ -3,7 +3,7 @@
 import { create } from 'zustand';
 
 export type ViewId = 'home' | 'projhome' | 'kanban' | 'chat' | 'sessions' | 'graph' | 'kb' | 'files' | 'metrics' | 'experiment' | 'approvals';
-export type DrawerTab = 'comments' | 'brief' | 'artifact' | 'trajectory';
+export type DrawerTab = 'comments' | 'brief' | 'artifact' | 'trajectory' | 'log';
 
 interface ToastItem {
   id: number;

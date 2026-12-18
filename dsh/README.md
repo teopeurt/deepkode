@@ -2,7 +2,17 @@
 
 helmsman's engine layer: a spawned dsh (Node) child process. Control goes over ACP (stdin/stdout); observation goes through the JSONL session logs (`.sessions/`).
 
-## Composition (cordis.yml)
+## Default engine (DSH 0.3.0-rc.3)
+
+Use the [root quickstart](../README.md) to install, build and launch. `node dsh/launcher.mjs` runs RC3; the former `cordis.yml` argument also selects RC3. The nested `rc3` package pins an independent toolchain and dependency graph so legacy diagnostics still work. RC3 shares the board, projection, storage and static hosting code with `dsh/`, and keeps runtime-specific auth, API, task orchestration and replay adapters in `rc3/`.
+
+RC3 defaults to `dsh/rc3/.state/` for the owner password hash, DSH home, database and JSONL sessions. Keep that state private. Override `HELMSMAN_AUTH_FILE`, `DSH_HOME`, `HELMSMAN_DB`, `HELMSMAN_SESSIONS_ROOT` and `HELMSMAN_FS_ROOTS` only with intentional server-owned paths. Do not point RC3 at a legacy session root; migration has not been verified. Legacy shell/file tools and agent presets are not mounted by RC3.
+
+**Settings → Model** accepts separate keys for DeepSeek, OpenAI and Anthropic and exposes their catalogs. A saved key is not a successful provider connection. Custom routes may still be configured by the operator with `HELMSMAN_PROVIDER_CONFIG`; browser-managed custom routes and more credential types are covered in the [provider integration design](../docs/specs/003-provider-integrations.md).
+
+## Legacy composition (cordis.yml)
+
+To run it intentionally, install the legacy dependencies in `dsh/` and use `node dsh/launcher.mjs --legacy` from the repository root, or select a specific legacy diagnostic composition by path. Keep its state separate from RC3.
 
 A granular spine (modeled on dsh's headless-agent composition) + an ACP control channel:
 

@@ -8,6 +8,8 @@ dist/
 dsh/.sessions/
 dsh/.sessions-archive/
 dsh/.sessions*/
+dsh/rc3/.state/
+dsh/rc3/.runtime-*/
 
 # task-level worktrees (execution isolation areas)
 .helmsman/

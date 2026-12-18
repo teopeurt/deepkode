@@ -47,6 +47,24 @@ export interface Comment {
   at: number;                 // epoch ms
 }
 
+/** Safe diagnostic timeline entry derived server-side from persisted session events */
+export type DiagnosticKind = 'started' | 'completed' | 'cancelled' | 'failed';
+
+export interface DiagnosticEntry {
+  seq: number;
+  at: number;
+  turn: number;
+  kind: DiagnosticKind;
+  message?: string;
+  status?: number;
+  code?: string;
+}
+
+export interface TaskDiagnostics {
+  entries: DiagnosticEntry[];
+  truncated: boolean;
+}
+
 /** Execution = session (D1.2 1:1); TaskState is the execution unit of a board card (the N in 1 card N executions) */
 export interface TaskState {
   id: string;                 // = dsh session id (opaque, the UI does not parse it)
@@ -72,6 +90,8 @@ export interface TaskState {
   isolated?: boolean;
   /** Task-level isolated workspace (git worktree) */
   worktree?: { path: string; branch: string } | null;
+  /** Bounded, server-sanitized diagnostic timeline (latest 100 events; older history flagged by truncated) */
+  diagnostics?: TaskDiagnostics;
 }
 
 /** Waiting discriminated union (§2.5): non-null = the task is paused awaiting a decision */
@@ -280,11 +300,11 @@ interface ProjectionState {
   loadProjects: () => Promise<void>;
   loadProject: (pid: string) => Promise<void>;
   loadCard: (cardId: string) => Promise<void>;
-  loadTask: (sid: string) => Promise<void>;
+  loadTask: (sid: string) => Promise<boolean>;
   /** Simple chats (group A) */
   loadChats: (pid: string) => Promise<void>;
   loadChat: (sid: string, pid?: string) => Promise<void>;
-  createChat: (pid: string) => Promise<string | null>;
+  createChat: (pid: string, modelSelection?: api.ModelSelection) => Promise<string | null>;
   sendChat: (sid: string, text: string) => Promise<boolean>;
   renameChat: (sid: string, title: string) => Promise<boolean>;
   forkChat: (sid: string, pid?: string) => Promise<string | null>;
@@ -392,9 +412,9 @@ export const useProjection = create<ProjectionState>((set, get) => ({
     }
   },
 
-  createChat: async (pid) => {
+  createChat: async (pid, modelSelection) => {
     try {
-      const r = await api.createChat(pid);
+      const r = await api.createChat(pid, modelSelection);
       set((s) => ({ revision: s.revision + 1 }));
       await get().loadChats(pid);
       return r.session_id;
@@ -497,26 +517,42 @@ export const useProjection = create<ProjectionState>((set, get) => ({
   loadTask: async (sid) => {
     try {
       const t = await api.getTask(sid);
-      set((s) => {
-        // Look up the owning card by sid (scan executions in the cards dictionary)
-        for (const pid of Object.keys(s.cards)) {
-          for (const cardId of Object.keys(s.cards[pid])) {
-            if (s.cards[pid][cardId].executions[sid]) {
-              return {
-                cards: {
-                  ...s.cards,
-                  [pid]: {
-                    ...s.cards[pid],
-                    [cardId]: { ...s.cards[pid][cardId], executions: { ...s.cards[pid][cardId].executions, [sid]: t } },
-                  },
+      const s = get();
+      // Look up the owning card by sid (scan executions in the cards dictionary)
+      for (const pid of Object.keys(s.cards)) {
+        for (const cardId of Object.keys(s.cards[pid])) {
+          if (s.cards[pid][cardId].executions[sid]) {
+            set({
+              cards: {
+                ...s.cards,
+                [pid]: {
+                  ...s.cards[pid],
+                  [cardId]: { ...s.cards[pid][cardId], executions: { ...s.cards[pid][cardId].executions, [sid]: t } },
                 },
-              };
-            }
+              },
+            });
+            return true;
           }
         }
-        return {};
-      });
-    } catch { /* a failed single-task fetch does not block the rest */ }
+      }
+      // Simple chats live outside cards: update the chat container if this session is already loaded
+      for (const pid of Object.keys(s.chats)) {
+        if (s.chats[pid]?.[sid]) {
+          set({ chats: { ...s.chats, [pid]: { ...s.chats[pid], [sid]: t } } });
+          return true;
+        }
+      }
+      // A chat may be listed but not yet loaded in full: attach the fresh TaskState under its project
+      for (const pid of Object.keys(s.chatList)) {
+        if (s.chatList[pid]?.some((c) => c.session_id === sid)) {
+          set({ chats: { ...s.chats, [pid]: { ...(s.chats[pid] ?? {}), [sid]: t } } });
+          return true;
+        }
+      }
+      return false;
+    } catch { /* a failed single-task fetch does not block the rest */
+      return false;
+    }
   },
 
   createCard: async (pid, input) => {

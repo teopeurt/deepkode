@@ -14,6 +14,7 @@ import {
 } from '../store/projection';
 import { StatusPill } from '../components/StatusPill';
 import { TrajectoryView } from './TrajectoryView';
+import { SessionLog, SessionLogFailure } from '../components/SessionLog';
 import { Markdown } from '../components/Markdown';
 import { AcceptanceEvidence } from '../components/AcceptanceEvidence';
 import { ContextCards } from '../components/ContextCards';
@@ -26,6 +27,7 @@ const TABS: { id: DrawerTab; label: string }[] = [
   { id: 'brief', label: 'Brief' },
   { id: 'artifact', label: 'Artifacts' },
   { id: 'trajectory', label: 'Trajectory' },
+  { id: 'log', label: 'Log' },
 ];
 
 export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string }) {
@@ -87,6 +89,11 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
     })();
     return () => { alive = false; };
   }, [pid, cardId]);
+
+  useEffect(() => {
+    // Backfill the selected task's REST projection (including server-derived diagnostics) when the generation changes.
+    if (sid) void useProjection.getState().loadTask(sid);
+  }, [sid]);
 
   const setTab = (t: DrawerTab) => {
     useUi.getState().setRoute({ tab: t });
@@ -246,6 +253,16 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
         </>
       );
     }
+    if (tab === 'log') {
+      return (
+        <SessionLog
+          sessionId={sid}
+          diagnostics={task?.diagnostics}
+          loading={!task}
+          onRefresh={() => useProjection.getState().loadTask(sid)}
+        />
+      );
+    }
     return task ? (
       <TrajectoryView task={task} stream={tab === 'trajectory' ? stream : undefined} usageOverride={briefRows[sid]?.usage} />
     ) : null;
@@ -310,6 +327,9 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
           <Button mini variant="ghost" onClick={calibrate} disabled={!online} title="D1.7: AI explores and proposes acceptance criteria → you confirm → written back to the card's acceptance criteria automatically">🔬 Calibrate requirement</Button>
         </div>
       </div>
+
+      {/* Latest safe failure summary near the header; full timeline lives in the Log tab */}
+      <SessionLogFailure diagnostics={task?.diagnostics} />
 
       {/* Acceptance criteria (requirement contract, D1.7): written back after calibration is confirmed; delivery-tier executions are accepted against it on completion */}
       {card.criteria ? (

@@ -57,7 +57,7 @@ function parseHash() {
   const hashPid = params.pid;
   if (hashPid) {
     const view = params.view && VIEW_ITEMS.some((v) => v.id === params.view) ? (params.view as ViewId) : 'projhome';
-    const tab = (['comments', 'brief', 'artifact', 'session', 'trajectory'].includes(params.tab || '')
+    const tab = (['comments', 'brief', 'artifact', 'session', 'trajectory', 'log'].includes(params.tab || '')
       ? (params.tab === 'session' ? 'trajectory' : params.tab) : 'comments') as DrawerTab;
     useUi.getState().setRoute({ pid: hashPid, view, openId: params.open || null, tab, sessionId: params.t || null });
     const { pendingProjects } = useUi.getState();

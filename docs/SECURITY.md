@@ -1,15 +1,14 @@
 # Security model
 
-Helmsman's engine can run an agent with a shell, read files and drive git on the host, so **every route requires an authenticated session**.
-The underlying dsh web server has no authentication of its own; `dsh/helmsman-auth.js` adds it in one place by wrapping the server's route,
-WebSocket-upgrade and fallback lookup, so routes registered by any plugin are gated automatically.
+Helmsman can browse configured server paths and drive git on the host, so **business API routes require an authenticated session**.
+The default RC3 runtime uses `dsh/rc3/helmsman-auth.js`; the legacy runtime uses `dsh/helmsman-auth.js`. The static sign-in page and public auth endpoints intentionally remain reachable without a session.
 
 ## Setup
 
 ```bash
-cd dsh
-node auth-setup.mjs            # prompts (no echo) and writes ./.helmsman-auth.json (mode 600, scrypt hash only)
-node launcher.mjs cordis.yml   # refuses to start if no credential exists
+HELMSMAN_AUTH_FILE="$PWD/dsh/rc3/.state/.helmsman-auth.json" \
+  nix develop path:./dsh/rc3 --command node dsh/auth-setup.mjs
+nix develop path:./dsh/rc3 --command node dsh/launcher.mjs
 ```
 
 - Reset the password by running `auth-setup.mjs` again and restarting the engine (a restart also drops every session).

@@ -47,33 +47,27 @@ The repository still contains the earlier task-based workspace: a local-first co
 
 ### Prerequisites
 
-- Node.js ≥ 22
-- `DEEPSEEK_API_KEY` (the engine calls DeepSeek)
+- Nix and direnv (see `AGENTS.md`). The default engine uses the pinned Node 24 dev shell in `dsh/rc3`.
+- An API key for at least one of DeepSeek, OpenAI or Anthropic to run model requests. The app can start without a provider key.
 
 ### Start
 
-The legacy engine takes the **engine-plugin form** (the same shape as the official dsh web): all business logic runs as plugins inside the
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) engine process,
-and a single process serves the API + the live event stream. The frontend talks to the engine directly through the Vite proxy.
+The default launcher runs [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `0.3.0-rc.3` and serves the UI, API and live events from one loopback address. Run these commands from the repository root:
 
 ```bash
-# 1. Engine (dsh/) —— a single process containing all business plugins
-cd dsh && pnpm install
-node auth-setup.mjs                                 # one-time: set the owner password (the engine refuses to start without it)
-node launcher.mjs cordis.yml                        # → http://127.0.0.1:3081
-
-# 2. Frontend (web/)
-cd web && pnpm install && pnpm dev                  # → http://127.0.0.1:5173
+direnv exec . bash -c 'cd web && pnpm install --frozen-lockfile && pnpm exec vite build'
+(cd dsh/rc3 && nix develop path:. --command pnpm install --frozen-lockfile --ignore-scripts)
+HELMSMAN_AUTH_FILE="$PWD/dsh/rc3/.state/.helmsman-auth.json" \
+  nix develop path:./dsh/rc3 --command node dsh/auth-setup.mjs
+nix develop path:./dsh/rc3 --command node dsh/launcher.mjs
 ```
 
-Open http://127.0.0.1:5173 in a browser → sign in (see [docs/SECURITY.md](docs/SECURITY.md)) → register a project directory → create a card → board / approvals / knowledge base.
-(The Vite proxy forwards `/api` and `/api/events` to 3081 —— the engine is the server; there is no separate product-service process.)
+Open http://127.0.0.1:3081, sign in, and add a provider key in **Settings → Model**. Choose a project default model there or override it in **New chat** before sending a message. The RC3 default writes to separate state; it does not migrate legacy history or mount legacy shell/file tools and agent presets. For fallback and state details, see [the engine guide](dsh/README.md) and [security setup](docs/SECURITY.md).
 
 ### Tests
 
 ```bash
-# Engine plugin chain validation (each plugin ships its own cordis composition for validation, see dsh/*.cordis.yml)
-cd dsh && node --test test/auth.test.mjs            # authentication end-to-end tests (boots the engine on throwaway ports)
+nix develop path:./dsh/rc3 --command node dsh/rc3/integration-rc3.mjs
 ```
 
 ### Tech stack
@@ -88,7 +82,9 @@ cd dsh && node --test test/auth.test.mjs            # authentication end-to-end 
 
 ```
 dsh/         dsh engine composition + business plugins (api/tasks/board/approval/kb/worktree/model-select)
-  ├─ cordis.yml            main composition (engine process = all services)
+  ├─ launcher.mjs          default engine entry point
+  ├─ rc3/                 default DSH runtime, dependencies and integration test
+  ├─ cordis.yml            legacy fallback composition
   ├─ <prefix>-*.js         business plugins (file names keep the original project prefix) (API / orchestration / projection / approvals / knowledge base / isolation / model switching)
   ├─ agent-presets/        task-level presets such as guard (tools/persona)
   └─ *.cordis.yml          standalone validation compositions for each plugin
