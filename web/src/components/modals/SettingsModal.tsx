@@ -369,6 +369,7 @@ export function SettingsModal() {
 
   return (
     <Modal open={open} onClose={() => setOpen(false)} wide>
+      <div className="set-shell">
       <div className="set-head">
         <h3>Settings</h3>
         <Button variant="quiet" mini onClick={() => setOpen(false)}>Close</Button>
@@ -380,7 +381,8 @@ export function SettingsModal() {
           </button>
         ))}
       </div>
-      <div className="set-body">{body}</div>
+      <div className="set-body" key={tab} tabIndex={0} role="region" aria-label={`${TABS.find((t) => t.id === tab)?.label ?? 'Settings'} settings`}>{body}</div>
+      </div>
     </Modal>
   );
 }

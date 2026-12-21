@@ -47,7 +47,7 @@ The repository still contains the earlier task-based workspace: a local-first co
 
 ### Prerequisites
 
-- Nix and direnv (see `AGENTS.md`). The default engine uses the pinned Node 24 dev shell in `dsh/rc3`.
+- [mise](https://mise.jdx.dev/) (see `AGENTS.md`). `mise.toml` pins Node and pnpm.
 - An API key for at least one of DeepSeek, OpenAI or Anthropic to run model requests. The app can start without a provider key.
 
 ### Start
@@ -55,11 +55,14 @@ The repository still contains the earlier task-based workspace: a local-first co
 The default launcher runs [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `0.3.0-rc.3` and serves the UI, API and live events from one loopback address. Run these commands from the repository root:
 
 ```bash
-direnv exec . bash -c 'cd web && pnpm install --frozen-lockfile && pnpm exec vite build'
-(cd dsh/rc3 && nix develop path:. --command pnpm install --frozen-lockfile --ignore-scripts)
+mise trust ./mise.toml
+mise install
+mise exec -- pnpm --dir web install --frozen-lockfile
+mise exec -- pnpm --dir web exec vite build
+mise exec -- pnpm --dir dsh/rc3 install --frozen-lockfile
 DEEPKODE_AUTH_FILE="$PWD/dsh/rc3/.state/.deepkode-auth.json" \
-  nix develop path:./dsh/rc3 --command node dsh/auth-setup.mjs
-nix develop path:./dsh/rc3 --command node dsh/launcher.mjs
+  mise exec -- node dsh/auth-setup.mjs
+mise exec -- node dsh/launcher.mjs
 ```
 
 Open http://127.0.0.1:3081, sign in, and add a provider key in **Settings → Model**. Choose a project default model there or override it in **New chat** before sending a message. The RC3 default writes to separate state; it does not migrate legacy history or mount legacy shell/file tools and agent presets. For fallback and state details, see [the engine guide](dsh/README.md) and [security setup](docs/SECURITY.md).
@@ -67,7 +70,7 @@ Open http://127.0.0.1:3081, sign in, and add a provider key in **Settings → Mo
 ### Tests
 
 ```bash
-nix develop path:./dsh/rc3 --command node dsh/rc3/integration-rc3.mjs
+mise exec -- node dsh/rc3/integration-rc3.mjs
 ```
 
 ### Tech stack

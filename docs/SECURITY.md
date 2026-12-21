@@ -7,8 +7,8 @@ The default RC3 runtime uses `dsh/rc3/deepkode-auth.js`; the legacy runtime uses
 
 ```bash
 DEEPKODE_AUTH_FILE="$PWD/dsh/rc3/.state/.deepkode-auth.json" \
-  nix develop path:./dsh/rc3 --command node dsh/auth-setup.mjs
-nix develop path:./dsh/rc3 --command node dsh/launcher.mjs
+  mise exec -- node dsh/auth-setup.mjs
+mise exec -- node dsh/launcher.mjs
 ```
 
 - Reset the password by running `auth-setup.mjs` again and restarting the engine (a restart also drops every session).
