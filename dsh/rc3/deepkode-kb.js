@@ -288,7 +288,16 @@ function parseDistillJson(text) {
  * Distill: create a distill session inside the engine → followup → whenIdle → read session.events directly.
  * Replaces v1's acp.sessionNew + sessionPrompt + polling the JSONL.
  */
-async function distillWithEngine(ctx, input, timeoutMs = 120000) {
+async function distillWithEngine(ctx, input, timeoutMs = 120000, options = {}) {
+  if (options.disabled) return null
+  const route = { provider: options.provider ?? 'deepseek-official', model: options.model ?? 'deepseek-v4-flash' }
+  if (options.local && !options.provider) return null
+  if (options.local) {
+    const llm = ctx.get('llm')
+    let configured = false
+    try { configured = Boolean(llm) && await llm.isModelInCatalog(route.provider, route.model) } catch { configured = false }
+    if (!configured) return null
+  }
   const sid = SessionId(`distill-${randomUUID().slice(0, 12)}`)
   let dispose
   try {
@@ -298,8 +307,16 @@ async function distillWithEngine(ctx, input, timeoutMs = 120000) {
       // distill only consumes the prompt text (task output is inlined) and never touches project files:
       // cwd points at a separate temp directory so the agent cannot get the main workspace path and modify project files
       meta: { cwd: '/tmp' },
-      agentOptions: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
-      setup: (agentCtx) => {
+      agentOptions: route,
+      setup: (agentCtx, agent) => {
+        if (options.textOnly) {
+          if (!agent) throw new Error('text-only memory agent scope is unavailable')
+          const inherited = agentCtx.tools.getAll(agent)
+          if (inherited.length > 0) agentCtx.tools.restrict({ deny: inherited.map((tool) => tool.name) })
+          const visible = agentCtx.tools.getAll(agent)
+          if (visible.length > 0) throw new Error('text-only memory agent still has tools')
+          return
+        }
         // distill preset: pure text distillation, no file/command tools mounted (D3-6 fix: previously it got all tools and modified project files)
         try {
           // view() needs an explicit scope: passing agentCtx inside the agent's setup gives the current agent scope
@@ -349,9 +366,15 @@ function extractLastAssistantText(events) {
 
 // ---------- Plugin body: routes + storage ----------
 
-export function apply(ctx) {
+export function apply(ctx, config = {}) {
   const { webServer } = ctx
   const storage = ctx.get('deepkodeStorage')?.storage
+  const localMode = config.localMode === true
+  const distillOptions = localMode
+    ? (config.localDistillProvider && config.localDistillModel
+      ? { local: true, textOnly: true, provider: config.localDistillProvider, model: config.localDistillModel }
+      : { disabled: true, local: true, textOnly: true })
+    : { local: false, textOnly: false }
   // Notes all go through SQLite (loaded via listNotes; with no project, fall back to the fixed default)
   const loadNotes = (project) => {
     if (!storage) return []
@@ -401,7 +424,7 @@ export function apply(ctx) {
             title,
             tail,
             related,
-          })
+          }, 120000, distillOptions)
           let note
           if (result && result.title) {
             note = makeNote({
@@ -548,7 +571,7 @@ export function apply(ctx) {
           title: body.title ?? '',
           tail: body.tail ?? '',
           related: body.related ?? [],
-        })
+        }, 120000, distillOptions)
         if (result == null) return json(res, 200, { skipped: true })
         const note = makeNote({
           projectId: body.project_id ?? 'default',

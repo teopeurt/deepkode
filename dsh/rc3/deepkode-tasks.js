@@ -7,31 +7,66 @@
 import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { createLocalWorkspacePolicy, workspacesOverlap } from './local-workspace-policy.js'
+import { mountLocalFileTools } from './local-file-tools.js'
+import { LocalRunState } from './local-run-state.js'
 
 export const name = 'deepkode-tasks'
 // Core services only; optional collaborators (agentPresets, storage, worktree, KB) stay behind ctx.get().
 export const inject = ['agents', 'sessions', 'llm', 'sessionData', 'deepkodeBoard', 'deepkodeStorage']
 
-export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', model: 'deepseek-v4-flash' } } = {}) {
+export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, localMode = false, localRoots, localProtectedPaths } = {}) {
   const { agents, sessions } = ctx
   const board = ctx.get('deepkodeBoard')
   const storage = ctx.get('deepkodeStorage')?.storage
   const worktree = ctx.get('deepkodeWorktree')
+  const localPolicy = localMode ? createLocalWorkspacePolicy({ roots: localRoots, protectedPaths: localProtectedPaths }) : null
+  const localRuns = localMode ? new LocalRunState({ storage, getBoard: () => board }) : null
+  const localSessions = new Map()
+  const localError = (message, code) => Object.assign(new Error(message), { code })
+  const ensureLocalAdapter = (sid, workspace) => {
+    const prior = localSessions.get(sid)
+    if (prior?.workspace === workspace) return prior.adapter
+    if (prior) prior.adapter.close()
+    const adapter = localPolicy.openWorkspace(workspace)
+    localSessions.set(sid, { workspace, adapter })
+    return adapter
+  }
+  const releaseWhenIdle = (agent, workspace, sid, token) => {
+    const done = () => localRuns.release(workspace, sid, token)
+    if (typeof agent.whenIdle === 'function') void agent.whenIdle().then(done, done)
+    else done()
+  }
 
   ctx.provide('deepkodeTasks', {
     /** Create a task: in-engine agents.create + first instruction (if sendBrief=false nothing is sent; wait for later input). Returns {sid, isolated}. */
-    async createTask({ cwd, brief, preset, project_id, card_id, sendBrief = true, internalize = false, modelSelection }) {
+    async createTask({ cwd, brief, preset, project_id, card_id, sendBrief = true, internalize = false, modelSelection, confirm_local = false }) {
       const selectedRoute = modelSelection ?? readProjectModel(project_id)
       if (selectedRoute && !await modelIsConfigured(selectedRoute)) {
         throw Object.assign(new Error('model is not configured'), { code: 'MODEL_NOT_CONFIGURED' })
       }
       const sid = SessionId(`task-${randomUUID().slice(0, 12)}`)
       const pid = project_id ?? 'default'
+      let localWorkspace = null
+      const localCard = localMode && Boolean(card_id)
+      if (localMode) {
+        const project = project_id
+          ? board?.projection?.projects?.[project_id]
+          : Object.values(board?.projection?.projects ?? {}).find((p) => p.path && p.path === cwd)
+        if (!project) throw localError('A registered project is required for local runs', 'LOCAL_WORKSPACE_REJECTED')
+        localWorkspace = localPolicy.assertWorkspace(project.path)
+        if (localPolicy.assertWorkspace(cwd) !== localWorkspace) {
+          throw localError('Tasks use the registered project workspace, not a proposed subdirectory', 'LOCAL_WORKSPACE_REJECTED')
+        }
+        if (localCard && confirm_local !== true) {
+          throw localError('Confirm editing the original local directory before starting a file-capable card run', 'LOCAL_CONFIRMATION_REQUIRED')
+        }
+      }
       // Task-level isolation: git repo → worktree (the agent runs in the isolation area and does not write the main workspace); non-git/failure falls back to the project directory
       let runCwd = cwd
       let worktreeInfo = null
       let isolated = false
-      if (worktree && card_id) {
+      if (!localMode && worktree && card_id) {
         const wt = worktree.prepare(cwd, card_id, sid.slice(0, 8))
         if (wt) {
           runCwd = wt.path
@@ -40,6 +75,13 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
           isolated = true // M5: isolation area unavailable → visible flag (frontend shows "running in shared directory")
         }
       }
+      let localLease = null
+      if (localCard) {
+        ensureLocalAdapter(sid, localWorkspace)
+        localLease = localRuns.acquire(localWorkspace, sid)
+      }
+      let leaseWatched = false
+      try {
       // Register the projection first, then create the agent: session/event starts right after create, so registration must come first
       if (board && (project_id || card_id)) {
         if (card_id) {
@@ -74,7 +116,8 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
         meta: { cwd: runCwd },
         agentOptions: selectedRoute ?? defaultRoute,
         // Task-level assembly: preset mounting (native replacement for patch 3) + model-selection hook point
-        setup: async (agentCtx) => {
+        setup: async (agentCtx, agent) => {
+          if (localCard) mountLocalFileTools(agentCtx, ensureLocalAdapter(sid, localWorkspace), { sid, workspace: localWorkspace, runs: localRuns, agent })
           if (preset) {
             const presets = ctx.get('agentPresets')
             if (presets) await presets.mount(agentCtx, preset)
@@ -110,8 +153,13 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
           source: { kind: 'user' },
         }))
       }
+      if (localCard) { releaseWhenIdle(agent, localWorkspace, sid, localLease); leaseWatched = true }
       console.log(`[deepkode-tasks] created ${sid} cwd=${runCwd} project=${pid ?? '-'} card=${card_id ?? '-'}${isolated ? ' (ISOLATION FAILED)' : ''}${sendBrief ? '' : ' (waiting input)'}`)
-      return { sid, isolated, worktree: worktreeInfo }
+      return { sid, isolated, worktree: worktreeInfo, local_workspace: localWorkspace }
+      } catch (e) {
+        if (localLease && !leaseWatched) localRuns.release(localWorkspace, sid, localLease)
+        throw e
+      }
     },
 
     /** Cancel: in-engine agent.cancel (replaces v1's ACP session/cancel). */
@@ -123,7 +171,21 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
     },
 
     /** Comments = control channel: followup drives the agent. */
-    async sendComment(sid, text) {
+    async sendComment(sid, text, { confirm_local = false } = {}) {
+      const localCard = localMode && Boolean(board?.projection?.sessionCard?.[sid])
+      let localWorkspace = null
+      let localLease = null
+      let leaseWatched = false
+      if (localCard) {
+        if (confirm_local !== true) throw localError('Confirm editing the original local directory before continuing a file-capable card run', 'LOCAL_CONFIRMATION_REQUIRED')
+        const pid = board?.projection?.sessionProject?.[sid]
+        const project = board?.projection?.projects?.[pid]
+        if (!project) throw localError('Project workspace is unavailable', 'LOCAL_WORKSPACE_REJECTED')
+        localWorkspace = localPolicy.assertWorkspace(project.path)
+        ensureLocalAdapter(sid, localWorkspace)
+        localLease = localRuns.acquire(localWorkspace, sid)
+      }
+      try {
       // Historical session (not resumed after a restart): resume first to get a live agent, then drive it
       let agent = agents.get(SessionId(sid))
       if (!agent) {
@@ -131,6 +193,9 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
           const resumed = await agents.resume({
             resumeSessionId: SessionId(sid),
             agentOptions: defaultRoute,
+            setup: async (agentCtx, agent) => {
+              if (localCard) mountLocalFileTools(agentCtx, ensureLocalAdapter(sid, localWorkspace), { sid, workspace: localWorkspace, runs: localRuns, agent })
+            },
           })
           agent = resumed?.agent
         } catch (e) {
@@ -142,11 +207,26 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
         content: [{ type: 'text', text }],
         source: { kind: 'user' },
       }))
+      if (localLease) { releaseWhenIdle(agent, localWorkspace, sid, localLease); leaseWatched = true }
       return { ok: true }
+      } catch (e) {
+        if (localLease && !leaseWatched) localRuns.release(localWorkspace, sid, localLease)
+        throw e
+      }
+    },
+
+    /** Preflight before creating a local card so a busy workspace cannot leave an empty card behind. */
+    assertLocalCardReady({ project_id }) {
+      if (!localMode) return
+      const project = board?.projection?.projects?.[project_id]
+      if (!project) throw localError('A registered project is required for local runs', 'LOCAL_WORKSPACE_REJECTED')
+      const workspace = localPolicy.assertWorkspace(project.path)
+      localRuns.assertAvailable(workspace)
     },
 
     /** Fork a session: copy the original session's history into a new session (continues independently without affecting the original). Returns {sid}. */
     async forkTask({ sid, project_id, card_id }) {
+      if (localMode) throw localError('Fork is unavailable in local directory mode', 'LOCAL_OPERATION_UNAVAILABLE')
       const live = agents.get(SessionId(sid))
       if (live && !await sessions.flush(live.session)) throw new Error('could not flush parent session')
       const parent = await ctx.sessionData.open(SessionId(sid), { mode: 'read' })

@@ -128,8 +128,20 @@ function readJsonBody(req, limit = 4096) {
 
 // ---------- plugin ----------
 
-export async function apply(ctx) {
+export async function apply(ctx, { localMode = false } = {}) {
   const { webServer } = ctx
+  const isLoopback = (address) => address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1'
+  const localOnlyOk = (req) => {
+    if (!isLoopback(req.socket?.remoteAddress)) return false
+    if (['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip'].some((name) => req.headers?.[name] !== undefined)) return false
+    const host = req.headers?.host
+    if (typeof host !== 'string') return false
+    let parsed
+    try { parsed = new URL(`http://${host}`) } catch { return false }
+    if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsed.hostname)) return false
+    const port = parsed.port ? Number(parsed.port) : 80
+    return Number.isInteger(port) && port === req.socket?.localPort
+  }
 
   // Credential: fail closed. DEEPKODE_PASSWORD may bootstrap a missing file, and is scrubbed from the environment either way
   // so agent tasks (which run bash and inherit our env) never see it.
@@ -224,6 +236,7 @@ export async function apply(ctx) {
   // outside admission as well, so signed-out responses get the same protections.
   ctx.on('webserver/request', (req, res, next) => {
     setSecurityHeaders(res, pathOf(req))
+    if (localMode && !localOnlyOk(req)) return sendJson(res, 403, { error: 'local mode accepts direct loopback requests only' })
     return next()
   })
 
@@ -238,6 +251,7 @@ export async function apply(ctx) {
       handler: async (req, res, peer) => {
         const pathname = pathOf(req)
         setSecurityHeaders(res, pathname)
+        if (localMode && !localOnlyOk(req)) return sendJson(res, 403, { error: 'local mode accepts direct loopback requests only' })
         const unsafe = !SAFE_METHODS.has(req.method ?? 'GET')
         if (unsafe && !originOk(req)) return sendJson(res, 403, { error: 'cross-origin request refused' })
         if (!PUBLIC_PATHS.has(pathname)) {
@@ -273,6 +287,7 @@ export async function apply(ctx) {
       w = {
         ...route,
         handler: (req, socket, head, peer) => {
+          if (localMode && !localOnlyOk(req)) return reject(socket, 403, 'Forbidden')
           if (!originOk(req)) return reject(socket, 403, 'Forbidden')
           const sess = sessionOf(req)
           if (!sess) return reject(socket, 401, 'Unauthorized')
@@ -291,7 +306,7 @@ export async function apply(ctx) {
   let fallback = webServer.fallback
   Object.defineProperty(webServer, 'fallback', {
     configurable: true,
-    get: () => fallback && ({ ...fallback, auth: 'anonymous', handler: (req, res) => { setSecurityHeaders(res, pathOf(req)); return fallback.handler(req, res) } }),
+    get: () => fallback && ({ ...fallback, auth: 'anonymous', handler: (req, res) => { setSecurityHeaders(res, pathOf(req)); if (localMode && !localOnlyOk(req)) return sendJson(res, 403, { error: 'local mode accepts direct loopback requests only' }); return fallback.handler(req, res) } }),
     set: (v) => { fallback = v },
   })
 
@@ -305,6 +320,13 @@ export async function apply(ctx) {
     kind: 'exact',
     path: '/api/auth/status',
     handler: (req, res) => sendJson(res, 200, { authenticated: sessionOf(req) !== null }),
+  })
+
+  // Authenticated capability metadata; no filesystem paths or server details.
+  webServer.register({
+    kind: 'exact',
+    path: '/api/local-mode',
+    handler: (_req, res) => sendJson(res, 200, { enabled: localMode }),
   })
 
   webServer.register({

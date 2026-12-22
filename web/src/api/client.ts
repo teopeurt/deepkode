@@ -81,6 +81,10 @@ export interface CreateCardInput {
   deps?: string[]; // dependency contract: ids of existing cards in the same project (must be completed before this one)
   calibrate?: boolean; // D1.6 moment ①: calibrate the requirement first (AI proposes acceptance criteria → confirm → write back), then execute
   budget?: number; // execution budget in CNY (opt-in; Waiting{cost} suspends on overspend)
+  confirm_local?: boolean;
+}
+export function getLocalMode(): Promise<{ enabled: boolean }> {
+  return req('/local-mode');
 }
 export async function createCard(pid: string, input: CreateCardInput): Promise<{ card_id: string; session_id: string }> {
   const res = await fetch(BASE + '/projects/' + encodeURIComponent(pid) + '/cards', {
@@ -107,11 +111,11 @@ export async function markStatus(cardId: string, status: 'Done' | 'Failed' | 'Pe
 
 /** POST /api/cards/:cardId/executions —— start a new execution generation on a card (fork: derived from from_execution_id);
  *  new session = new execution; the original execution's event stream is kept for diffing. */
-export async function forkExecution(cardId: string, fromExecutionId?: string): Promise<{ session_id: string; forked_from?: string | null }> {
+export async function forkExecution(cardId: string, fromExecutionId?: string, confirmLocal = false): Promise<{ session_id: string; forked_from?: string | null }> {
   const res = await fetch(BASE + '/cards/' + encodeURIComponent(cardId) + '/executions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(fromExecutionId ? { from_execution_id: fromExecutionId } : {}),
+    body: JSON.stringify({ ...(fromExecutionId ? { from_execution_id: fromExecutionId } : {}), ...(confirmLocal ? { confirm_local: true } : {}) }),
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -141,11 +145,11 @@ export function getTask(sid: string): Promise<TaskState> {
 
 /** POST /api/tasks/:sid/comments —— comments = the only control channel (comments are control: instructions / guidance / decisions);
  *  the server sends it to the engine via ACP session/prompt; WS user/message + assistant/message flow back into the comment thread. */
-export async function postComment(sid: string, text: string): Promise<boolean> {
+export async function postComment(sid: string, text: string, confirmLocal = false): Promise<boolean> {
   const res = await fetch(BASE + '/tasks/' + encodeURIComponent(sid) + '/comments', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, ...(confirmLocal ? { confirm_local: true } : {}) }),
   });
   if (!res.ok) throw new Error('comment ' + res.status);
   const data = (await res.json()) as { ok?: boolean };

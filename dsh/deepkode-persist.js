@@ -126,6 +126,10 @@ export function apply(ctx) {
       dstTask = dstProj.chats[sid] ?? (dstProj.chats[sid] = newTaskState(sid))
     }
     if (dstTask) Object.assign(dstTask, srcTask)
+    if (dstTask) {
+      const evidence = storage.getLocalEvidence(sid)
+      if (evidence) dstTask.local_workspace = evidence
+    }
   }
   console.log(`[deepkode-persist] projection rebuilt: ${Object.keys(proj.projects).length} projects, ${restored} sessions replayed`)
 

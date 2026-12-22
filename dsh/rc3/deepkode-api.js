@@ -17,6 +17,7 @@ import { join, dirname, resolve, basename, sep, delimiter } from 'node:path'
 import { homedir } from 'node:os'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { parseSelection } from './model-routes.js'
+import { createLocalWorkspacePolicy, workspacesOverlap } from './local-workspace-policy.js'
 
 // ---------- Execution-economics pricing (D3-7: server-ts/pricing.ts ported as-is + weekday fix) ----------
 // DeepSeek V4 peak/off-peak pricing: peak = Beijing time Mon–Fri 9:00–12:00 ∪ 14:00–18:00,
@@ -55,16 +56,17 @@ function estCostFrom(usage, price) {
 export const name = 'deepkode-api'
 export const inject = ['webServer', 'deepkodeBoard', 'deepkodeTasks', 'deepkodeStorage', 'sessionTitle', 'sessions', 'agents']
 
-export function apply(ctx) {
+export function apply(ctx, { localMode = false, localRoots, localProtectedPaths } = {}) {
   const { webServer } = ctx
   const board = ctx.get('deepkodeBoard')
   const tasks = ctx.get('deepkodeTasks')
   const storage = ctx.get('deepkodeStorage')?.storage
+  const localPolicy = localMode ? createLocalWorkspacePolicy({ roots: localRoots, protectedPaths: localProtectedPaths }) : null
   // ---------- filesystem confinement ----------
   // Directory browsing / project registration / task cwd are confined to DEEPKODE_FS_ROOTS (path-delimiter separated,
   // default: the user's home directory). Symlinks are resolved first, so a link can't lead out of a root.
   const realOf = (p) => { try { return realpathSync(p) } catch { return resolve(p) } }
-  const fsRoots = () => (process.env.DEEPKODE_FS_ROOTS ? process.env.DEEPKODE_FS_ROOTS.split(delimiter).filter(Boolean) : [homedir()]).map(realOf)
+  const fsRoots = () => localMode ? localPolicy.roots : (process.env.DEEPKODE_FS_ROOTS ? process.env.DEEPKODE_FS_ROOTS.split(delimiter).filter(Boolean) : [homedir()]).map(realOf)
   const within = (p, root) => p === root || p.startsWith(root.endsWith(sep) ? root : root + sep)
   const inFsRoots = (p) => { const r = realOf(p); return fsRoots().some((root) => within(r, root)) }
   const isDir = (p) => { try { return statSync(p).isDirectory() } catch { return false } }
@@ -84,6 +86,15 @@ export function apply(ctx) {
     req.on('end', () => { try { resolve(buf ? JSON.parse(buf) : {}) } catch (e) { reject(e) } })
     req.on('error', reject)
   })
+  const localFailure = (res, e) => {
+    if (['LOCAL_CONFIRMATION_REQUIRED', 'LOCAL_WORKSPACE_BUSY', 'LOCAL_OPERATION_UNAVAILABLE'].includes(e?.code)) {
+      return json(res, 409, { error: e.message, code: e.code })
+    }
+    if (['LOCAL_WORKSPACE_REJECTED', 'LOCAL_LINK_REJECTED', 'LOCAL_FILE_REJECTED', 'LOCAL_FILE_TOO_LARGE', 'LOCAL_UTF8_INVALID'].includes(e?.code)) {
+      return json(res, 403, { error: e.message, code: e.code })
+    }
+    return json(res, 500, { error: e?.message ?? String(e) })
+  }
   // Project profiles (P0 §2.6 three-axis combination; persisted in SQLite)
   const ensureBuiltins = (pid) => {
     if (storage) storage.seedProfiles(pid)
@@ -96,8 +107,12 @@ export function apply(ctx) {
     const cardId = board.projection.sessionCard[sid]
     const proj = board.projection.projects[pid]
     if (!proj) return undefined
-    if (cardId) return proj.cards[cardId]?.executions[sid]
-    return proj.chats[sid]
+    const t = cardId ? proj.cards[cardId]?.executions[sid] : proj.chats[sid]
+    if (t && localMode && !t.local_workspace) {
+      const evidence = storage?.getLocalEvidence?.(sid)
+      if (evidence) t.local_workspace = evidence
+    }
+    return t
   }
   /** Status counts [Pending, Running, Done, Failed, Cancelled] (by each card's latest execution status) */
   const countStatus = (p) => {
@@ -132,12 +147,20 @@ export function apply(ctx) {
           try {
             const body = await readBody(req)
             if (!body.name || !body.path) return json(res, 400, { error: 'name and path required' })
-            const pathNorm = String(body.path).trim().replace(/\/+$/, '')
+            let pathNorm = String(body.path).trim().replace(/\/+$/, '')
             const name = String(body.name).trim()
-            if (!isDir(pathNorm)) return json(res, 400, { error: 'path is not an existing directory' })
-            if (!inFsRoots(pathNorm)) return json(res, 403, { error: 'path is outside the allowed roots (DEEPKODE_FS_ROOTS)' })
+            if (localMode) {
+              try { pathNorm = localPolicy.assertWorkspace(pathNorm) } catch (e) { return json(res, 403, { error: e.message, code: e.code }) }
+            } else {
+              if (!isDir(pathNorm)) return json(res, 400, { error: 'path is not an existing directory' })
+              if (!inFsRoots(pathNorm)) return json(res, 403, { error: 'path is outside the allowed roots (DEEPKODE_FS_ROOTS)' })
+            }
             // Removal is recoverable: re-importing the same directory → unarchive + reuse the original id (v1 semantics)
             const archived = storage ? storage.findArchivedProject(pathNorm) : undefined
+            if (localMode) {
+              const overlap = Object.values(board.projection.projects).find((p) => p.id !== archived?.id && p.path && workspacesOverlap(p.path, pathNorm))
+              if (overlap) return json(res, 409, { error: 'workspace overlaps an existing project', code: 'LOCAL_WORKSPACE_BUSY' })
+            }
             let isRestored = false
             if (archived) {
               if (storage) storage.unarchiveProject(archived.id)
@@ -225,6 +248,12 @@ export function apply(ctx) {
           const body = await readBody(req)
           const p = getProject(decodeURIComponent(cards[1]))
           if (!p) return json(res, 404, { error: 'project not found' })
+          if (localMode && body.confirm_local !== true) {
+            return json(res, 409, { error: 'Confirm editing the original local directory before creating a file-capable card', code: 'LOCAL_CONFIRMATION_REQUIRED' })
+          }
+          if (localMode) {
+            try { tasks.assertLocalCardReady({ project_id: p.id }) } catch (e) { return localFailure(res, e) }
+          }
           const cardId = body.id ?? `c-${Date.now().toString(36)}`
           const created = Date.now()
           board.ensureCard(p.id, {
@@ -243,9 +272,16 @@ export function apply(ctx) {
             milestone: body.milestone ?? null, criteria: body.criteria ?? null,
             deps: body.deps ?? [], budget: body.budget ?? null, created_at: created,
           })
+          if (localMode) {
+            const brief = body.description?.trim() ? `${String(body.title).trim()}\n\n${String(body.description).trim()}` : String(body.title).trim()
+            const { sid } = await tasks.createTask({
+              cwd: p.path, brief, preset: body.preset, project_id: p.id, card_id: cardId, confirm_local: true,
+            })
+            return json(res, 201, { card_id: cardId, session_id: sid })
+          }
           return json(res, 201, { card_id: cardId })
         } catch (e) {
-          return json(res, 500, { error: e?.message ?? String(e) })
+          return localFailure(res, e)
         }
       }
       // GET /api/projects/:pid/chats/archived —— archived chat list (includes data for the restore entry point)
@@ -315,6 +351,7 @@ export function apply(ctx) {
       if (filesM && req.method === 'GET') {
         const p = getProject(decodeURIComponent(filesM[1]))
         if (!p) return json(res, 404, { error: 'project not found' })
+        if (localMode) return json(res, 409, { error: 'Use the card file tools in local directory mode', code: 'LOCAL_OPERATION_UNAVAILABLE' })
         return json(res, 200, listFileTree(p.path))
       }
       // GET /api/projects/:pid/files/read?path= —— file preview (migrated from v1 readProjectFile)
@@ -322,6 +359,7 @@ export function apply(ctx) {
       if (fileReadM && req.method === 'GET') {
         const p = getProject(decodeURIComponent(fileReadM[1]))
         if (!p) return json(res, 404, { error: 'project not found' })
+        if (localMode) return json(res, 409, { error: 'Use the card file tools in local directory mode', code: 'LOCAL_OPERATION_UNAVAILABLE' })
         const url = new URL(req.url ?? '', 'http://localhost')
         const rel = url.searchParams.get('path') ?? ''
         try {
@@ -336,6 +374,7 @@ export function apply(ctx) {
       if (repoM && req.method === 'GET') {
         const p = getProject(decodeURIComponent(repoM[1]))
         if (!p) return json(res, 404, { error: 'project not found' })
+        if (localMode) return json(res, 409, { error: 'Repository commands are unavailable in local directory mode', code: 'LOCAL_OPERATION_UNAVAILABLE' })
         return json(res, 200, repoStatus(p.path))
       }
       // POST /api/projects/:pid/checkout {branch} —— switch to an EXISTING local branch (never creates one)
@@ -343,6 +382,7 @@ export function apply(ctx) {
       if (coM && req.method === 'POST') {
         const p = getProject(decodeURIComponent(coM[1]))
         if (!p) return json(res, 404, { error: 'project not found' })
+        if (localMode) return json(res, 409, { error: 'Branch switching is unavailable in local directory mode', code: 'LOCAL_OPERATION_UNAVAILABLE' })
         let body
         try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid body' }) }
         return json(res, ...checkoutBranch(p.path, body?.branch))
@@ -494,10 +534,11 @@ export function apply(ctx) {
             preset: body.preset,
             project_id: found.project.id,
             card_id: found.card.id,
+            confirm_local: body.confirm_local === true,
           })
           return json(res, 201, { card_id: found.card.id, session_id: sid, forked_from: body.from_execution_id ?? null })
         } catch (e) {
-          return json(res, 500, { error: e?.message ?? String(e) })
+          return localFailure(res, e)
         }
       }
       // POST /api/cards/:cardId/calibrate —— requirement calibration (new execution generation + calib flag)
@@ -505,6 +546,7 @@ export function apply(ctx) {
       if (calib && req.method === 'POST') {
         const found = findCard(decodeURIComponent(calib[1]))
         if (!found) return json(res, 404, { error: 'card not found' })
+        if (localMode) return json(res, 409, { error: 'Calibration is unavailable in local directory mode', code: 'LOCAL_OPERATION_UNAVAILABLE' })
         try {
           const { sid } = await tasks.createTask({
             cwd: found.project.path,
@@ -543,10 +585,11 @@ export function apply(ctx) {
             preset: body.preset,
             project_id: body.project_id,
             card_id: body.card_id,
+            confirm_local: body.confirm_local === true,
           })
           return json(res, 201, { session_id: sid })
         } catch (e) {
-          return json(res, 500, { error: e?.message ?? String(e) })
+          return localFailure(res, e)
         }
       }
       // POST /api/tasks/:sid/comments —— comments = control channel
@@ -555,10 +598,10 @@ export function apply(ctx) {
         try {
           const body = await readBody(req)
           if (!body.text) return json(res, 400, { error: 'text required' })
-          await tasks.sendComment(decodeURIComponent(comment[1]), body.text)
+          await tasks.sendComment(decodeURIComponent(comment[1]), body.text, { confirm_local: body.confirm_local === true })
           return json(res, 200, { ok: true })
         } catch (e) {
-          return json(res, 500, { error: e?.message ?? String(e) })
+          return localFailure(res, e)
         }
       }
       // GET /api/tasks/:sid —— task state (frontend contract: TaskState projection shape)
@@ -622,10 +665,10 @@ export function apply(ctx) {
         try {
           const body = await readBody(req)
           if (!body.text) return json(res, 400, { error: 'text required' })
-          await tasks.sendComment(decodeURIComponent(m[1]), body.text)
+          await tasks.sendComment(decodeURIComponent(m[1]), body.text, { confirm_local: body.confirm_local === true })
           return json(res, 200, { ok: true })
         } catch (e) {
-          return json(res, 500, { error: e?.message ?? String(e) })
+          return localFailure(res, e)
         }
       }
       // POST /api/chats/:sid/fork —— fork the chat (copy history into a new session)
@@ -640,7 +683,7 @@ export function apply(ctx) {
           })
           return json(res, 201, { session_id: newSid, forked_from: srcSid })
         } catch (e) {
-          return json(res, 500, { error: e?.message ?? String(e) })
+          return localFailure(res, e)
         }
       }
       // POST /api/chats/:sid/archive —— archive the chat (remove from list; projection marks archived)
@@ -814,6 +857,7 @@ export function apply(ctx) {
       const pathname = (req.url ?? '').split('?')[0]
       // POST /api/experiments/run —— run a batch of tasks (new cards execute automatically)
       if (pathname === '/api/experiments/run' && req.method === 'POST') {
+        if (localMode) return json(res, 409, { error: 'Experiment runs are unavailable in local directory mode', code: 'LOCAL_OPERATION_UNAVAILABLE' })
         try {
           const body = await readBody(req)
           const projectId = typeof body.project_id === 'string' ? body.project_id : undefined
@@ -892,6 +936,7 @@ export function apply(ctx) {
       const url = new URL(req.url ?? '', 'http://localhost')
       // POST /api/fs/pick —— native folder-picker dialog (macOS)
       if (pathname === '/api/fs/pick' && req.method === 'POST') {
+        if (localMode) return json(res, 409, { error: 'Native folder picker is unavailable in local directory mode; browse the configured roots', code: 'LOCAL_OPERATION_UNAVAILABLE' })
         // No native dialog off macOS (or headless): tell the client to fall back to /api/fs/list browsing
         if (process.platform !== 'darwin') return json(res, 501, { error: 'native folder picker unavailable on this host' })
         try {

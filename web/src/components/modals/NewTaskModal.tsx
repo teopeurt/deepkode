@@ -22,6 +22,8 @@ export function NewTaskModal() {
   const pid = useUi((s) => s.pid);
   const toast = useUi((s) => s.toast);
   const createCard = useProjection((s) => s.createCard);
+  const localMode = useProjection((s) => s.localMode);
+  const projectPath = useProjection((s) => (pid ? s.projects[pid]?.path ?? '' : ''));
 
   const [title, setTitle] = useState('');
   const [kind, setKind] = useState('task');
@@ -32,6 +34,7 @@ export function NewTaskModal() {
   const [note, setNote] = useState('');
   const [depIds, setDepIds] = useState<string[]>([]);
   const [calibrate, setCalibrate] = useState(false);
+  const [confirmLocal, setConfirmLocal] = useState(false);
   const [budget, setBudget] = useState('');
   const [busy, setBusy] = useState(false);
   const peak = isPeakHour();
@@ -49,6 +52,11 @@ export function NewTaskModal() {
 
   // Load the project's profiles when opening (the default is pre-selected —— visible to the user, §2.6 "pre-filled at card creation")
   useEffect(() => {
+    if (!open) return;
+    setConfirmLocal(false);
+  }, [open]);
+
+  useEffect(() => {
     if (!open || !pid) return;
     void listProfiles(pid).then((ps) => {
       setProfiles(ps);
@@ -58,7 +66,7 @@ export function NewTaskModal() {
   }, [open, pid]);
 
   const submit = async () => {
-    if (!pid || !title.trim() || busy) return;
+    if (!pid || !title.trim() || busy || (localMode && !confirmLocal)) return;
     setBusy(true);
     // Notes are merged into the description (first context; card = asset, description = requirement description)
     const desc = note.trim() ? (description.trim() ? `${description.trim()}
@@ -71,12 +79,13 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
       milestone: milestone.trim() || undefined,
       preset: presetId || undefined,
       deps: depIds.length ? depIds : undefined,
-      calibrate: calibrate || undefined,
+      calibrate: localMode ? false : (calibrate || undefined),
       budget: budget.trim() && Number(budget) > 0 ? Number(budget) : undefined,
+      confirm_local: localMode ? confirmLocal : undefined,
     });
     setBusy(false);
     if (cardId) {
-      toast(calibrate ? 'Card created; running requirement calibration first (AI proposes acceptance criteria → you confirm → then it runs)' : 'Card created; the engine runs its first execution automatically');
+      toast(localMode ? 'Card created; running directly in the original local directory (no sandbox)' : (calibrate ? 'Card created; running requirement calibration first (AI proposes acceptance criteria → you confirm → then it runs)' : 'Card created; the engine runs its first execution automatically'));
       setOpen(false);
       setTitle('');
       setKind('task');
@@ -184,10 +193,21 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
         <label>Requirement description</label>
         <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional: acceptance criteria / constraints / context (check calibration below to have the AI propose acceptance criteria)" />
       </div>
-      <label className="calibrate-opt" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, margin: '4px 0 10px', cursor: 'pointer' }}>
+      {!localMode ? <label className="calibrate-opt" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, margin: '4px 0 10px', cursor: 'pointer' }}>
         <input type="checkbox" checked={calibrate} onChange={(e) => setCalibrate(e.target.checked)} />
         <span>Calibrate the requirement first (D1.7): the AI explores and proposes acceptance criteria → you confirm → written back automatically → then it runs</span>
-      </label>
+      </label> : null}
+      {localMode ? (
+        <div className="local-confirm" style={{ border: '1px solid var(--yellow)', borderRadius: 8, padding: 10, margin: '8px 0 10px', fontSize: 12.5 }}>
+          <strong>Local · no sandbox</strong>
+          <p style={{ margin: '6px 0' }}>This run writes directly to the original directory, not a copy. There is no sandbox isolation; run tests manually.</p>
+          <code style={{ display: 'block', margin: '6px 0', wordBreak: 'break-all' }}>{projectPath || 'Resolved project path unavailable'}</code>
+          <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer' }}>
+            <input type="checkbox" checked={confirmLocal} onChange={(e) => setConfirmLocal(e.target.checked)} />
+            <span>I confirm the resolved folder above is the original local directory I want edited.</span>
+          </label>
+        </div>
+      ) : null}
       <div className="field">
         <label>Execution budget ¥ (optional · opt-in budget gate; overspending suspends it awaiting approval)</label>
         <input
@@ -208,7 +228,7 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
       </div>
       <div className="modal-actions">
         <Button variant="quiet" onClick={() => setOpen(false)}>Cancel</Button>
-        <Button variant="primary" disabled={!title.trim() || busy} onClick={submit}>Create and run</Button>
+        <Button variant="primary" disabled={!title.trim() || busy || (localMode && !confirmLocal)} onClick={submit}>{localMode ? 'Confirm and run locally' : 'Create and run'}</Button>
       </div>
     </Modal>
   );

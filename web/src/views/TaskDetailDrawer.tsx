@@ -36,6 +36,7 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
   const usage = useProjection((s) => s.usage);
   const streams = useProjection((s) => s.streams);
   const conn = useProjection((s) => s.conn);
+  const localMode = useProjection((s) => s.localMode);
   const projects = useProjection((s) => s.projects);
   const toast = useUi((s) => s.toast);
 
@@ -321,10 +322,11 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
           {task?.isolated ? <span title="Creating the task isolation area failed; this execution writes directly to the shared project directory" style={{ fontSize: 10, color: 'var(--yellow)', border: '1px solid var(--yellow)', borderRadius: 6, padding: '0 5px' }}>⚠ Running in shared directory</span> : null}
           {unmet.length ? <span style={{ color: 'var(--yellow)' }}>Waiting on upstream: {unmet.join(', ')}</span> : null}
           {task?.worktree ? <span className="tag" title={task.worktree.path}>Isolated · {task.worktree.branch}</span> : null}
+          {task?.local_workspace ? <span className="tag" title={task.local_workspace.path}>Local · no sandbox</span> : null}
           {task?.waiting ? <span className="waiting-chip">⏸ Awaiting approval: {waitingLabel(task.waiting.kind)}</span> : null}
           {st === 'Running' ? <Button mini variant="ghost" onClick={cancel} disabled={!online}>⏹ Stop</Button> : null}
           <Button mini variant="ghost" onClick={fork} disabled={!online || unmet.length > 0} title={unmet.length ? 'Waiting on upstream: dependencies unfinished, cannot start' : 'Derive a new execution generation from the current execution (keeps the original event stream)'}>⑂ fork</Button>
-          <Button mini variant="ghost" onClick={calibrate} disabled={!online} title="D1.7: AI explores and proposes acceptance criteria → you confirm → written back to the card's acceptance criteria automatically">🔬 Calibrate requirement</Button>
+          <Button mini variant="ghost" onClick={calibrate} disabled={!online || localMode} title={localMode ? 'Requirement calibration is unavailable in local directory mode' : "D1.7: AI explores and proposes acceptance criteria → you confirm → written back to the card's acceptance criteria automatically"}>🔬 Calibrate requirement</Button>
         </div>
       </div>
 
@@ -336,6 +338,33 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
         <div className="criteria-bar">
           <span className="criteria-label">Acceptance criteria</span>
           <code className="criteria-text">{card.criteria}</code>
+        </div>
+      ) : null}
+
+      {task?.local_workspace ? (
+        <div className="local-evidence" style={{ border: '1px solid var(--yellow)', borderRadius: 8, padding: '8px 10px', margin: '8px 0', fontSize: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <strong>Local · no sandbox</strong>
+            <code style={{ wordBreak: 'break-all' }}>{task.local_workspace.path}</code>
+          </div>
+          <div style={{ color: 'var(--text3)', marginTop: 4 }}>Edits above are already in the original directory; tests are manual.</div>
+          {task.local_workspace.changes.length > 0 ? (
+            <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+              {task.local_workspace.changes.map((change) => (
+                <li key={change.path} style={{ margin: '3px 0' }}>
+                  <span style={{ textTransform: 'uppercase', fontSize: 10, marginRight: 6 }}>{change.kind}</span>
+                  <code>{change.path}</code>
+                  {change.diff ? (
+                    <details style={{ marginTop: 4 }}>
+                      <summary style={{ cursor: 'pointer' }}>Diff</summary>
+                      <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'break-word', margin: '4px 0', maxHeight: 260, overflow: 'auto' }}>{change.diff}</pre>
+                    </details>
+                  ) : null}
+                </li>
+              ))}
+            </ul>
+          ) : <div style={{ marginTop: 4 }}>No file changes recorded.</div>}
+          {task.local_workspace.truncated ? <div style={{ color: 'var(--yellow)', marginTop: 4 }}>Change evidence was truncated.</div> : null}
         </div>
       ) : null}
 

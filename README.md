@@ -67,10 +67,42 @@ mise exec -- node dsh/launcher.mjs
 
 Open http://127.0.0.1:3081, sign in, and add a provider key in **Settings → Model**. Choose a project default model there or override it in **New chat** before sending a message. The RC3 default writes to separate state; it does not migrate legacy history or mount legacy shell/file tools and agent presets. For fallback and state details, see [the engine guide](dsh/README.md) and [security setup](docs/SECURITY.md).
 
+### Local directory mode (opt-in)
+
+Local directory mode lets one owner edit ordinary folders they control from a card task on the same machine. It is a **path boundary, not an OS sandbox**: edits affect the original directory, the runner stays the engine's OS user, and disabling the mode does not undo edits.
+
+- **Keep it off the Tailscale service.** Enable it only on the direct loopback gateway; never put a proxy in front of it.
+- **Server configuration only** (no browser toggle). From the repository root:
+
+```bash
+mise trust ./mise.toml
+mise install
+mise exec -- pnpm --dir web install --frozen-lockfile
+mise exec -- pnpm --dir web exec vite build
+mise exec -- pnpm --dir dsh/rc3 install --frozen-lockfile
+DEEPKODE_AUTH_FILE="$PWD/dsh/rc3/.state/.deepkode-auth.json" \
+  mise exec -- node dsh/auth-setup.mjs
+
+export DEEPKODE_LOCAL_MODE=1
+export DEEPKODE_FS_ROOTS="$HOME/deepkode-workspaces"   # explicit non-empty list; use the platform path delimiter
+mise exec -- node dsh/launcher.mjs
+```
+
+`DEEPKODE_LOCAL_MODE` accepts only `1` or `0`/unset. In local mode `DEEPKODE_FS_ROOTS` is required and must not overlap Deepkode's source, runtime, state, credentials or model config. Sign in with the owner credential you just set at `http://127.0.0.1:3081`; add an existing folder inside a configured root through **New project**. Root paths are resolved canonically; symlinks and enclosing/protected roots are rejected. A registered folder that later moves is refused.
+
+**What a card can do:** only a card execution gets two text file tools, `read_workspace_text` and `write_workspace_text`, relative to the registered folder. There is no shell, delete, patch interpreter, subagent, automatic worktree, acceptance gate or auto-merge. Ordinary chats remain chat-only. One write-capable run per folder is allowed, including confirmed follow-ups. Before **New card**, **Run**, or a follow-up write, the UI shows **Local · no sandbox**, the exact resolved folder and an explicit confirmation. File changes appear in task detail: a text diff in Git-marker folders and changed paths in plain folders. These edits are already on disk; **run project tests yourself in a terminal**.
+
+**Project memory:** leaving `DEEPKODE_LOCAL_DISTILL_PROVIDER` and `DEEPKODE_LOCAL_DISTILL_MODEL` unset disables model distillation and keeps rule-based note capture with zero distillation model requests. Set both together to opt into a separate memory route; it is checked against the model catalog, mounted without tools, and skipped (never falling back to the task model or DeepSeek) when unavailable. Notes remain project-scoped.
+
+**Model requests still go to your configured provider.** Local mode does not mean local inference, and it does not remove the need for a provider key set in **Settings → Model**.
+
+**Rollback:** stop the engine, unset `DEEPKODE_LOCAL_MODE` (or set it to `0`) and start it again. Worktrees/acceptance/approval compose in normal mode; history, notes and local evidence persist in the configured state stores. Rollback does not reverse files already edited. This first release is verified on Linux only; macOS requires its own smoke test before being claimed.
+
 ### Tests
 
 ```bash
 mise exec -- node dsh/rc3/integration-rc3.mjs
+mise exec -- node dsh/rc3/integration-local.mjs --phase all
 ```
 
 ### Tech stack

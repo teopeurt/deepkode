@@ -137,6 +137,7 @@ export default function App() {
   // Startup: initial fetch + direct hash navigation + WS subscription (exponential-backoff reconnect on disconnect; catch up by last_seq after reconnecting)
   useEffect(() => {
     const boot = async () => {
+      await useProjection.getState().loadLocalMode();
       await useProjection.getState().loadProjects();
       parseHash();
       const { pid: hp } = useUi.getState();

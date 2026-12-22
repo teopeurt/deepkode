@@ -75,6 +75,12 @@ class Storage {
         PRIMARY KEY (project_id, key)
       );
 
+      CREATE TABLE IF NOT EXISTS local_evidence (
+        session_id TEXT PRIMARY KEY,
+        value      TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       -- P1 policy learning (O6: every approval decision can be captured as a policy atom; command-pattern allowlists etc. wait on an engine seam, so approval policies land first)
       CREATE TABLE IF NOT EXISTS policies (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -312,6 +318,16 @@ class Storage {
   getConfig(projectId, key) {
     const row = this.db.prepare("SELECT value FROM settings WHERE project_id = ? AND key = ?").get(projectId, key);
     return row?.value;
+  }
+  setLocalEvidence(sessionId, evidence) {
+    this.db.prepare(
+      "INSERT INTO local_evidence (session_id, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at"
+    ).run(sessionId, JSON.stringify(evidence), now());
+  }
+  getLocalEvidence(sessionId) {
+    const row = this.db.prepare("SELECT value FROM local_evidence WHERE session_id = ?").get(sessionId);
+    if (!row?.value) return null;
+    try { return JSON.parse(row.value); } catch { return null; }
   }
   projectConfig(id) {
     const row = this.db.prepare("SELECT config_json FROM projects WHERE id = ?").get(id);

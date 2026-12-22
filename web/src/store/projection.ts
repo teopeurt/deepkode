@@ -90,6 +90,12 @@ export interface TaskState {
   isolated?: boolean;
   /** Task-level isolated workspace (git worktree) */
   worktree?: { path: string; branch: string } | null;
+  /** Confirmed local-directory writes (original folder, no sandbox) */
+  local_workspace?: {
+    path: string;
+    changes: { path: string; kind: 'created' | 'modified'; diff?: string }[];
+    truncated: boolean;
+  } | null;
   /** Bounded, server-sanitized diagnostic timeline (latest 100 events; older history flagged by truncated) */
   diagnostics?: TaskDiagnostics;
 }
@@ -296,8 +302,10 @@ interface ProjectionState {
   conn: ConnState;
   maxEventSeq: number;                                // WS event seq watermark
   activeSessionId: string | null;                     // WS session event boundary (usage attribution)
+  localMode: boolean;
   revision: number;                                   // +1 on any projection change (subscribed to by views / debounced refresh)
   loadProjects: () => Promise<void>;
+  loadLocalMode: () => Promise<void>;
   loadProject: (pid: string) => Promise<void>;
   loadCard: (cardId: string) => Promise<void>;
   loadTask: (sid: string) => Promise<boolean>;
@@ -341,6 +349,7 @@ export const useProjection = create<ProjectionState>((set, get) => ({
   conn: 'offline',
   maxEventSeq: 0,
   activeSessionId: null,
+  localMode: false,
   revision: 0,
 
   loadProjects: async () => {
@@ -354,6 +363,13 @@ export const useProjection = create<ProjectionState>((set, get) => ({
     } catch (e) {
       set({ loading: false, error: e instanceof Error ? e.message : String(e) });
     }
+  },
+
+  loadLocalMode: async () => {
+    try {
+      const r = await api.getLocalMode();
+      set({ localMode: r.enabled === true });
+    } catch { set({ localMode: false }); }
   },
 
   loadProject: async (pid) => {
@@ -569,7 +585,16 @@ export const useProjection = create<ProjectionState>((set, get) => ({
 
   forkExecution: async (cardId, fromExecutionId) => {
     try {
-      const r = await api.forkExecution(cardId, fromExecutionId);
+      const s = get();
+      let path = '';
+      for (const pid of Object.keys(s.cards)) {
+        if (s.cards[pid]?.[cardId]) { path = s.projects[pid]?.path ?? ''; break; }
+      }
+      if (s.localMode) {
+        const ok = window.confirm(`Local · no sandbox\n\nContinue editing the original directory?\n${path}\n\nChanges affect the original directory, not a copy. There is no sandbox isolation, and tests run manually.`);
+        if (!ok) return null;
+      }
+      const r = await api.forkExecution(cardId, fromExecutionId, s.localMode);
       set((s) => ({ revision: s.revision + 1 }));
       await get().loadCard(cardId);
       return r.session_id;
@@ -618,7 +643,19 @@ export const useProjection = create<ProjectionState>((set, get) => ({
 
   postComment: async (sid, text) => {
     try {
-      const ok = await api.postComment(sid, text);
+      const s = get();
+      let path = '';
+      for (const pid of Object.keys(s.cards)) {
+        for (const cardId of Object.keys(s.cards[pid])) {
+          if (s.cards[pid][cardId].executions[sid]) { path = s.projects[pid]?.path ?? ''; break; }
+        }
+        if (path) break;
+      }
+      if (s.localMode && path) {
+        const ok = window.confirm(`Local · no sandbox\n\nContinue editing the original directory?\n${path}\n\nChanges affect the original directory, not a copy. There is no sandbox isolation, and tests run manually.`);
+        if (!ok) return false;
+      }
+      const ok = await api.postComment(sid, text, s.localMode && Boolean(path));
       if (ok) set((s) => ({ revision: s.revision + 1 }));
       return ok;
     } catch (e) {
