@@ -136,26 +136,56 @@ class FrameParser {
 }
 
 export function connect(socketPath) {
-  const client = http2.connect("http://flowkit-executor.local", {
-    createConnection: () => net.createConnection({ path: socketPath }),
-  });
-
-  // Transport-level failures (socket gone, GOAWAY) surface as per-request
-  // errors; a session-level listener only keeps the process from crashing.
-  client.on("error", () => {});
-
-  return client;
+  // Deepkode restarts its executor sidecar; the vendored transport therefore
+  // treats the HTTP/2 session as replaceable: a request on a dead session
+  // reopens a fresh connection instead of poisoning every later call.
+  let session = null
+  const openSession = () => {
+    if (!session || session.destroyed || session.closed) {
+      session = http2.connect('http://flowkit-executor.local', {
+        createConnection: () => net.createConnection({ path: socketPath }),
+      })
+      // Transport-level failures (socket gone, GOAWAY) surface as per-request
+      // errors; a session-level listener only keeps the process from crashing.
+      session.on('error', () => {})
+    }
+    return session
+  }
+  const client = {
+    socketPath,
+    request(headers) {
+      return openSession().request(headers)
+    },
+    reopen() {
+      const stale = session
+      session = null
+      try { stale?.close() } catch { /* already gone */ }
+    },
+    close() {
+      const live = session
+      session = null
+      try { live?.close() } catch { /* already gone */ }
+    },
+  }
+  return client
 }
 
 export function close(client) {
-  client.close();
+  client.close()
 }
+
+// Transport failures (untyped errors) may hit a stale session after an
+// executor restart; the caller reopens a fresh connection and re-runs the call.
+const TRANSPORT_ATTEMPTS = 3
+const TRANSPORT_RETRY_MS = 150
 
 // Unary RPC: resolves { message } on stream end; rejects on non-zero
 // grpc-status trailers (with the decoded grpc-message). gRPC trailers are
 // mandatory, so completion waits for both the stream end and the trailers.
+// Typed gRPC statuses never retry; transport failures (a dead session after an
+// executor restart) reopen a fresh connection and retry, bounded.
 export function unaryCall(client, methodPath, requestSpec, msg, responseSpec, { timeoutMs = 60_000 } = {}) {
-  return new Promise((resolve, reject) => {
+  const attempt = (remaining) => new Promise((resolve, reject) => {
     let settled = false;
     const settle = (fn, value) => {
       if (!settled) {
@@ -213,7 +243,18 @@ export function unaryCall(client, methodPath, requestSpec, msg, responseSpec, { 
       maybeFinish();
     });
 
-    req.on("error", (error) => settle(reject, error));
+    req.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (remaining > 1) {
+        client.reopen();
+        setTimeout(() => attempt(remaining - 1).then(resolve, reject), TRANSPORT_RETRY_MS);
+      } else {
+        reject(error);
+      }
+    });
+
     req.on("end", () => {
       ended = true;
       maybeFinish();
@@ -221,6 +262,8 @@ export function unaryCall(client, methodPath, requestSpec, msg, responseSpec, { 
 
     req.end(frame(encode(requestSpec, msg)));
   });
+
+  return attempt(TRANSPORT_ATTEMPTS);
 }
 
 // Server-streaming RPC: onEvent(message) fires per event as it arrives; the

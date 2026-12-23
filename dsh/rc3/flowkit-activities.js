@@ -236,7 +236,7 @@ export function createFlowkitActivities({
     }
   }
 
-  const runAgent = async ({ context, purpose, prompt, maxTurns = 1, timeoutMs }) => {
+  const runAgent = async ({ context, purpose, prompt, maxTurns = 1, timeoutMs, onSession }) => {
     requireRunner()
     const subject = context?.subject ?? {}
     const project = projectFor(subject.projectId)
@@ -252,6 +252,9 @@ export function createFlowkitActivities({
       modelSelection: subject.modelSelection,
       maxTurns,
       timeoutMs,
+      // Reports the session id as soon as one exists so callers can keep a
+      // cancel-abortable mapping (workflow_activity_state pending rows).
+      onSession,
     })
   }
 
@@ -417,6 +420,10 @@ export function createFlowkitActivities({
     const project = projectFor(subject.projectId)
     const taskId = input?.taskId
     const goal = input?.input?.goal ?? input?.goal ?? ''
+    // Mark the operation pending (and its DSH session once one exists) so a
+    // run cancel aborts the live session (spec §7); the final commit below
+    // overwrites the row with the recorded output for replay.
+    saveState(runContext, 'kernel.branch_task', { pending: true, session_id: null })
     const prompt = workflowPrompt({
       purpose: 'branch_task',
       subject,
@@ -432,7 +439,12 @@ export function createFlowkitActivities({
     })
     let run
     try {
-      run = await runAgent({ context: runContext, purpose: 'branch_task', prompt })
+      run = await runAgent({
+        context: runContext,
+        purpose: 'branch_task',
+        prompt,
+        onSession: (sid) => saveState(runContext, 'kernel.branch_task', { pending: true, session_id: sid }),
+      })
     } catch (error) {
       return fail(error)
     }

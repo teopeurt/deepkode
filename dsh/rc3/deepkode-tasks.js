@@ -290,7 +290,7 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
     async runWorkflowAgent({
       cwd, prompt, projectId, cardId, confirmLocal = false,
       purpose = 'workflow-step', modelSelection, maxTurns = 1,
-      timeoutMs = DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS,
+      timeoutMs = DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS, onSession,
     } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length === 0) {
         throw localError('runWorkflowAgent requires a nonempty prompt', 'WORKFLOW_AGENT_INVALID')
@@ -304,6 +304,9 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
         throw Object.assign(new Error('model is not configured'), { code: 'MODEL_NOT_CONFIGURED', retryable: true })
       }
       const sid = SessionId(`task-${randomUUID().slice(0, 12)}`)
+      // Report the session id immediately so the caller can keep a
+      // cancel-abortable mapping before any agent work starts.
+      try { onSession?.(sid) } catch { /* mapping is best effort */ }
       let localWorkspace = null
       if (localMode) {
         const project = projectId

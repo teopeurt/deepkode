@@ -58,22 +58,64 @@ function normalizeConfig(config = {}) {
     worker: pick(config.worker, process.env.DEEPKODE_FLOWKIT_WORKER) ?? 'deepkode-node',
     localMode: Boolean(config.localMode),
     clientTimeoutMs: Number(config.clientTimeoutMs ?? 60_000),
+    /** How long the driver keeps backing off across a transient executor outage. */
+    transientWindowMs: Number(config.transientWindowMs ?? 120_000),
   }
 }
 
-/** Tolerant task extraction from a FlowKit run snapshot (tasks may live on the run or inside branch plans). */
+/** Tolerant task extraction from a FlowKit run snapshot. While a plan is
+ * active the branch outcomes carry the live task rows; once it joins (branches
+ * nil) the interpreter's settled orchestration step result carries the final
+ * task statuses. */
+const BRANCH_TASK_STATUS = {
+  Pending: 'pending',
+  Retrying: 'retrying',
+  Succeeded: 'completed',
+  Failed: 'failed',
+  Cancelled: 'cancelled',
+}
+
+function branchOutcomeTasks(run) {
+  const branches = run?.branches
+  if (!branches || typeof branches !== 'object') return []
+  const out = []
+  for (const branch of Object.values(branches)) {
+    if (!branch || typeof branch !== 'object') continue
+    const outcomes = branch.outcomes
+    if (outcomes && typeof outcomes === 'object' && !Array.isArray(outcomes)) {
+      out.push(
+        ...Object.values(outcomes)
+          .filter((outcome) => outcome && typeof outcome === 'object')
+          .map((outcome) => ({
+            id: outcome.task_id ?? undefined,
+            status: BRANCH_TASK_STATUS[outcome.status] ?? String(outcome.status ?? '').toLowerCase(),
+            summary: outcome.result?.summary ?? outcome.last_error ?? undefined,
+          })),
+      )
+      continue
+    }
+    const tasks = branch.tasks ?? branch.plan?.tasks
+    if (Array.isArray(tasks)) out.push(...tasks)
+  }
+  return out
+}
+
+function stepResultTasks(run) {
+  const steps = run?.projections?.kernelState?.stepResults
+  if (!steps || typeof steps !== 'object') return []
+  const out = []
+  for (const result of Object.values(steps)) {
+    if (Array.isArray(result?.tasks) && result.tasks.length > 0) out.push(...result.tasks)
+  }
+  return out
+}
+
 function extractTasks(run) {
   if (!run || typeof run !== 'object') return []
   if (Array.isArray(run.tasks)) return run.tasks
-  const out = []
-  const branches = run.branches
-  if (branches && typeof branches === 'object') {
-    for (const branch of Object.values(branches)) {
-      const tasks = branch?.tasks ?? branch?.plan?.tasks
-      if (Array.isArray(tasks)) out.push(...tasks)
-    }
-  }
-  return out
+  const out = branchOutcomeTasks(run)
+  if (out.length > 0) return out
+  return stepResultTasks(run)
 }
 
 /**
@@ -92,7 +134,8 @@ export function createFlowkitService({
   createBridge,
   activityContext,
   pollDelayMs = 100,
-  maxIdleCycles = 60,
+  /** Idle cycles before the run is reported stalled (100ms default poll). */
+  maxIdleCycles = 600,
 } = {}) {
   if (!board) throw new TypeError('createFlowkitService: board is required')
   if (!storage) throw new TypeError('createFlowkitService: storage is required')
@@ -113,6 +156,18 @@ export function createFlowkitService({
   const namespace = () => cfg.namespace
   const isStopped = (runId) => serviceStopped || cancelledRuns.has(runId)
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  /**
+   * Transient classification for driver calls: typed gRPC ABORTED
+   * (lease/conflict, code 10) and UNAVAILABLE (code 14) plus every untyped
+   * error (a dead/restarting executor surfaces as a plain transport error)
+   * are retryable outages; any other typed status is a real failure.
+   */
+  const isTransient = (error) => {
+    const code = error?.code
+    if (typeof code === 'number') return code === 10 || code === 14
+    return !(error instanceof Error && error.name === 'TypeError')
+  }
 
   const available = () => Boolean(cfg.socket && cfg.activityToken && client)
 
@@ -163,23 +218,51 @@ export function createFlowkitService({
     })
   }
 
+  /**
+   * One guarded driver call: transient outages (a restarting executor, a
+   * lease/conflict race) back off and retry until the shared transient window
+   * closes; only then does the error surface and fail the run. Any success
+   * resets the outage clock.
+   */
+  async function guarded(runId, fn, outageState) {
+    try {
+      const result = await fn()
+      outageState.since = null
+      return result
+    } catch (error) {
+      if (isStopped(runId)) return null
+      if (!isTransient(error)) throw error
+      const since = outageState.since ?? Date.now()
+      if (Date.now() - since > cfg.transientWindowMs) throw error
+      outageState.since = since
+      await delay(Math.min(outageState.backoff, 2000))
+      outageState.backoff *= 2
+      return null
+    }
+  }
+
   /** Driver loop per plan Task 5: poll status → persist → work → tick + backoff. */
   async function drive(runId) {
     let idle = 0
+    const outage = { since: null, backoff: 250 }
     while (!isStopped(runId)) {
-      const { run } = await client.status({ namespace: cfg.namespace, runId })
+      const status = await guarded(runId, () => client.status({ namespace: cfg.namespace, runId }), outage)
+      if (isStopped(runId)) return
+      if (!status) { idle = 0; continue }
+      const run = status.run
       await persistSnapshot(runId, run)
       if (TERMINAL_STATUSES.has(run?.status)) return
-      const w = await client.work({ namespace: cfg.namespace, runId, worker: cfg.worker })
+      const w = await guarded(runId, () => client.work({ namespace: cfg.namespace, runId, worker: cfg.worker }), outage)
+      if (isStopped(runId)) return
       if (w?.run) await persistSnapshot(runId, w.run)
       if (w?.worked) { idle = 0; continue }
-      if (isStopped(runId)) return
+      if (!w) { idle = 0; continue }
       idle += 1
       if (idle > maxIdleCycles) {
         await failRun(runId, flowkitError('workflow stalled: no executable work within the retry window', 'FLOWKIT_STALLED'))
         return
       }
-      const t = await client.tick({ namespace: cfg.namespace, runId })
+      const t = await guarded(runId, () => client.tick({ namespace: cfg.namespace, runId }), outage)
       if (t?.run) await persistSnapshot(runId, t.run)
       await delay(pollDelayMs)
     }
@@ -306,6 +389,25 @@ export function createFlowkitService({
     }
   }
 
+  /**
+   * Cancel fences (Spec §7): the FlowKit cancel is durable first; then every
+   * DSH session recorded for this run (in workflow_activity_state, including
+   * the pending row of an in-flight branch task) is aborted and the local
+   * workspace leases release through the agent's idle hook.
+   */
+  function abortMappedSessions(runId) {
+    if (typeof tasks?.cancelTask !== 'function') return
+    let rows = []
+    try { rows = storage.listWorkflowActivityState?.(runId) ?? [] } catch { return }
+    for (const row of rows) {
+      let state
+      try { state = JSON.parse(row.state_json) } catch { continue }
+      const sid = state?.session_id
+      if (typeof sid !== 'string' || sid.length === 0) continue
+      try { tasks.cancelTask(sid) } catch { /* the session is already gone */ }
+    }
+  }
+
   async function cancelWorkflow(runId) {
     const row = storage.getWorkflowRun(runId)
     if (!row) throw flowkitError(`workflow run '${runId}' not found`, 'FLOWKIT_NOT_FOUND')
@@ -321,6 +423,7 @@ export function createFlowkitService({
     }
     if (run) await persistSnapshot(runId, run)
     else storage.updateWorkflowRun(runId, { status: 'Cancelled' })
+    abortMappedSessions(runId)
     const updated = storage.getWorkflowRun(runId)
     let workflow
     try { workflow = JSON.parse(updated.run_json) } catch { workflow = {} }
@@ -337,9 +440,21 @@ export function createFlowkitService({
   /** Restart drivers for nonterminal linkage rows; mark runs the executor lost as orphaned. */
   async function resumeActiveWorkflows() {
     if (!available()) return 0
+    const candidates = storage.listWorkflowRuns().filter(
+      (row) => !TERMINAL_STATUSES.has(row.status) && !drivers.has(row.run_id),
+    )
+    if (candidates.length === 0) return 0
+    // The activity callback bridge must be listening before any resumed run
+    // reaches the executor's next activity (a restarted Deepkode process has
+    // no bridge until this point).
+    const handlers = await resolveActivities()
+    if (!handlers) {
+      console.warn('[deepkode-flowkit] resume skipped: activity handlers are unavailable')
+      return 0
+    }
+    await ensureBridge(handlers)
     let resumed = 0
-    for (const row of storage.listWorkflowRuns()) {
-      if (TERMINAL_STATUSES.has(row.status) || drivers.has(row.run_id)) continue
+    for (const row of candidates) {
       try {
         const { run } = await client.status({ namespace: cfg.namespace, runId: row.run_id })
         await persistSnapshot(row.run_id, run)
@@ -415,6 +530,20 @@ export function apply(ctx, config = {}) {
   })
   ctx.provide('deepkodeFlowkit', service)
   console.log(`[deepkode-flowkit] workflow service provided: deepkodeFlowkit (integration ${service.available() ? 'enabled' : 'disabled'})`)
+  // Startup resume: drivers restart for nonterminal linkage rows with a
+  // bounded retry, so an executor that is still booting (or restarts around
+  // the same moment) cannot orphan a durable run at process start.
+  void (async () => {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      if (!service.available()) return
+      try {
+        if (await service.resumeActiveWorkflows() > 0) return
+      } catch (error) {
+        console.warn(`[deepkode-flowkit] startup resume attempt failed: ${error?.message ?? error}`)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+  })()
 }
 
 export default { name, inject, apply }
