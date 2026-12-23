@@ -98,11 +98,39 @@ mise exec -- node dsh/launcher.mjs
 
 **Rollback:** stop the engine, unset `DEEPKODE_LOCAL_MODE` (or set it to `0`) and start it again. Worktrees/acceptance/approval compose in normal mode; history, notes and local evidence persist in the configured state stores. Rollback does not reverse files already edited. This first release is verified on Linux only; macOS requires its own smoke test before being claimed.
 
+### FlowKit workflow cards (opt-in Elixir executor)
+
+Workflow cards run a pinned FlowKit definition (`triage → assess → plan → branch tasks → synthesize`) on a co-located **Elixir/OTP FlowKit executor** sidecar. The integration is **off unless `DEEPKODE_FLOWKIT_SOCKET` is set**; without it workflow routes return `503 FLOWKIT_UNAVAILABLE` and every other feature is unchanged.
+
+- **What you need:** PostgreSQL 16 (the executor's only durable store), Elixir 1.18/OTP 27 with `apps/flowkit_exec` deps compiled (`flowkit:` repo), and the same owner setup as local mode. No new npm or Hex dependencies.
+- **Shared configuration (both processes):**
+
+```bash
+export FLOWKIT_SERVICE_SOCKET=/tmp/flowkit-it/flowkit.sock     # gRPC Unix socket (owner-only dir)
+export FLOWKIT_ACTIVITY_SOCKET=/tmp/flowkit-it/activity.sock   # Deepkode activity callback socket
+export FLOWKIT_ACTIVITY_TOKEN="$(openssl rand -hex 32)"        # shared callback token, never logged
+export FLOWKIT_POSTGRES_URL=postgresql://postgres@127.0.0.1:5432/postgres
+export FLOWKIT_SCHEMA=flowkit_deepkode                          # optional, default as shown
+
+# Deepkode side
+export DEEPKODE_FLOWKIT_SOCKET="$FLOWKIT_SERVICE_SOCKET"
+export DEEPKODE_FLOWKIT_ACTIVITY_SOCKET="$FLOWKIT_ACTIVITY_SOCKET"
+export DEEPKODE_FLOWKIT_ACTIVITY_TOKEN="$FLOWKIT_ACTIVITY_TOKEN"
+# optional: DEEPKODE_FLOWKIT_NAMESPACE (deepkode), _WORKER (deepkode-node), _HANDLER_REGISTRY_VERSION (deepkode-v1)
+```
+
+- **Run the sidecar** from the FlowKit repo: `cd apps/flowkit_exec && LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 mix run scripts/deepkode_service.exs` (same env; it connects the store, listens on the socket and removes the socket on shutdown).
+- **Run Deepkode** as above (`DEEPKODE_LOCAL_MODE=1` works too — workflow cards obey the local-mode confirmation, workspace and single-writer rules, and run branch tasks one at a time).
+- **Use it:** in the UI, choose engine **FlowKit** on **New card** (or `POST /api/projects/:pid/workflows` with `confirm_local: true` in local mode). The API answers `202 {card_id, run_id}` immediately; card detail shows the workflow stage/status and task rows; `GET /api/workflows/:run_id` and `POST /api/workflows/:run_id/cancel` are the read/cancel surfaces.
+- **Crash behavior:** PostgreSQL holds the run. Restarting Deepkode or the sidecar resumes drivers/runs from durable state; in-flight activities replay by operation key instead of duplicating sessions or file writes; cancel fences late work and aborts the mapped live DSH session.
+- **End-to-end proof:** `scripts/run-flowkit-deepkode-integration.sh` (or `mise exec -- node dsh/rc3/integration-flowkit.mjs`) starts a disposable `--rm` PostgreSQL 16 container, the real sidecar and a real engine against temp state, exercises disabled/503, local-mode confirmation, a full run with one revise round, both restarts, cancel fencing and cleanup, and removes everything in `finally`.
+
 ### Tests
 
 ```bash
 mise exec -- node dsh/rc3/integration-rc3.mjs
 mise exec -- node dsh/rc3/integration-local.mjs --phase all
+bash scripts/run-flowkit-deepkode-integration.sh   # disposable PG 16 + real Elixir FlowKit sidecar + real engine
 ```
 
 ### Tech stack

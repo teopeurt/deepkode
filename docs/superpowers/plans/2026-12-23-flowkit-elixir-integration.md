@@ -784,7 +784,7 @@ git commit -m "feat(flowkit): add workflow card launch and detail UI"
   6. `POST /api/workflows/:run_id/cancel` transitions FlowKit run to `Cancelled`, aborts mapped DSH sessions, and late work is fenced;
   7. existing `integration-local.mjs --phase all` still passes; temp containers/processes/sockets/directories are removed in `finally`.
 
-- [ ] **Step 1: Write the harness skeleton and RED smoke**
+- [x] **Step 1: Write the harness skeleton and RED smoke**
 
 Create `dsh/rc3/integration-flowkit.mjs` with helpers adapted from `integration-local.mjs` (`call`, `login`, `stop`, `start`, mock SSE server) plus spawn/stop functions for the Elixir service and disposable PG container. Start with a single assertion that workflow route is unavailable when the socket env is unset, then run:
 
@@ -795,11 +795,11 @@ mise exec -- node dsh/rc3/integration-flowkit.mjs
 
 Expected: fails at missing workflow route/service until Tasks 1–6 are wired.
 
-- [ ] **Step 2: Implement the full scenario**
+- [x] **Step 2: Implement the full scenario**
 
 Follow the sequence above with explicit waits bounded by 60 seconds; inspect FlowKit status/history through Deepkode API, not only Deepkode memory. Use the mock SSE provider to script triage/assess/plan/synthesis; branch task activities write a fixture file inside the local root and record evidence. On BEAM restart, kill the service process with `SIGTERM` after observing `branches != null` in the status projection, wait for the status endpoint to become unavailable (or the socket to disappear), restart with the same PostgreSQL URL/schema/socket path, and continue the driver.
 
-- [ ] **Step 3: Run the integration and clean up**
+- [x] **Step 3: Run the integration and clean up**
 
 ```bash
 cd /home/appadmin/workspace/deepkode-flowkit
@@ -809,7 +809,7 @@ mise exec -- node dsh/rc3/integration-local.mjs --phase all
 
 The script's `finally` must stop Deepkode, BEAM, and the disposable PostgreSQL container (`docker rm -f -v`) and remove its temp directory. Verify no leftover containers/sockets remain.
 
-- [ ] **Step 4: Run final gates (FlowKit side and Deepkode side)**
+- [x] **Step 4: Run final gates (FlowKit side and Deepkode side)**
 
 FlowKit side (with disposable PostgreSQL 16 URL; TLS env for store per existing suite):
 
@@ -833,7 +833,7 @@ mise exec -- pnpm --dir web exec tsc --noEmit
 git diff --check
 ```
 
-- [ ] **Step 5: Commit docs and harness (only when execution is authorized)**
+- [x] **Step 5: Commit docs and harness (only when execution is authorized)**
 
 ```bash
 git add dsh/rc3/integration-flowkit.mjs scripts/run-flowkit-deepkode-integration.sh \
@@ -848,3 +848,16 @@ git commit -m "test(flowkit): add end-to-end integration harness and local runbo
 Execute in dependency order: FlowKit service/kernel surface → remote bridge → pinned definition/storage/client → Deepkode activity bridge → workflow service/API/driver → DSH activities → UI → end-to-end harness/gates.
 
 Use a fresh implementer and independent reviewer for each task. Do not start Task 2 without Task 1 green; do not start Task 5's real activity wiring without Task 4; do not call the integration complete until Task 8 passes with restart, cancel, local-mode confirmation, and existing regressions. Each task records RED/GREEN evidence and exact hashes; no commit or deployment occurs until explicitly authorized.
+
+---
+
+## Task 8 execution record (2026-12-23)
+
+The end-to-end harness (`dsh/rc3/integration-flowkit.mjs`) passed all six scenarios against a disposable PostgreSQL 16 container, the real Elixir sidecar (`apps/flowkit_exec/scripts/deepkode_service.exs`) and a real engine (local mode, mock loopback SSE provider), and `integration-local.mjs --phase all` still passes. Running it surfaced four production-contract gaps; each fix is minimal and preserves the security/local-mode rules:
+
+1. **Branch task input was dropped (FlowKit, `recovery.ex`).** `branch_plan_opts`'s `input_builder` sent only `taskId/agent/entryEpoch/stepIndex`, losing the planned task's `input` (the goal), so `kernel.branch_task` activities could not see what to do. The builder now also forwards the planned task input. Spec §4 wording updated in effect ("planned task input plus taskId/agent/entryEpoch/stepIndex" is the actual wire shape).
+2. **Orchestrator registration missing (FlowKit, `deepkode_handlers.ex`).** The `engineering` orchestration had no `kernel.orchestrator:engineering` registration, so the execute stage degraded to human and no run could ever complete. The registry now carries the Spec §4 registration (agents `coder`/`tester`, maxTasks 8, maxConcurrency 2, failFast false) with `maxConcurrency` pinned to **1 in local mode** (Spec §8) and a bounded branch retry policy (5 attempts, 2s→10s backoff) keyed off the registration, so parity fixtures without `retry` keep their one-attempt semantics.
+3. **Retryability was lost at the bridge (FlowKit, `remote_activity.ex` + `service/handler.ex`).** A bridge transport failure (executor or Deepkode restart mid-activity) arrived as a plain error string and committed the branch as permanently failed, contradicting Spec §5 crash/restart behavior. `RemoteActivity` now returns a typed `ActivityError` that preserves the handler's declared retryability and marks transport failures retryable; branch retries keep the same occurrence/effect identity so Deepkode's `workflow_activity_state` replay resolves the same operation key without a duplicate session or file write. The handler-registry key set test gained `kernel.orchestrator:engineering` and the branch-task input-unwrapping assertions.
+4. **Deepkode could not survive restarts (Deepkode, `deepkode-flowkit.js`, `flowkit-wire.mjs`, `flowkit-activities.js`, `deepkode-tasks.js`).** (a) `resumeActiveWorkflows` was never invoked, so a restarted engine left durable runs driverless — startup now resumes drivers with a bounded retry and starts the activity bridge first. (b) The driver marked a run `Failed` on the first executor outage; transient failures (ABORTED/UNAVAILABLE/untyped transport errors) now back off within a bounded window, and the idle budget covers the executor's lease-expiry window. (c) The vendored gRPC wire kept one HTTP/2 session; it now reopens after an executor restart and retries transport failures (typed gRPC statuses never retry). (d) Branch activities record a pending `workflow_activity_state` row (session id included) so `cancelWorkflow` aborts the mapped live DSH session and the local lease releases; task extraction reads branch outcomes while a plan is active and the interpreter's settled step results after the join.
+
+Evidence: `dsh/rc3/integration-flowkit.mjs` exit 0 with PASS 1–6 + `ALL SCENARIOS PASSED`, zero leftover containers/socket dirs; `integration-local.mjs --phase all` exit 0; FlowKit gates `flowkit_lang` 18 / `flowkit_store` 47 (with the disposable TLS fixture) / `flowkit_exec` 125 (+4 excluded interop) — 0 failures, format/Credo/Dialyzer clean; Deepkode gates 71 node tests, `vite build`, `tsc --noEmit`, `git diff --check` clean.

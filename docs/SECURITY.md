@@ -46,6 +46,16 @@ mise exec -- node dsh/launcher.mjs
   (or list the public origin in `DEEPKODE_ALLOWED_ORIGINS`) and set `X-Forwarded-Proto: https` so cookies get `Secure`.
 - Production: `pnpm build` in `web/`; the engine then serves `web/dist` itself on the same origin as `/api` (`deepkode-static.js`; override with `DEEPKODE_WEB_DIST`).
 
+## FlowKit executor sidecar (opt-in)
+
+The FlowKit workflow integration adds two **Unix domain sockets and one shared token** between the engine and the co-located Elixir executor. It is off unless `DEEPKODE_FLOWKIT_SOCKET` is set, and it adds no TCP listener and no distributed Erlang node.
+
+- **Transport:** the gRPC executor socket and the Deepkode activity-callback socket live under an owner-only (`0700`) directory; the callback bridge chmods its socket `0600` and never logs the token. The executor never sees provider credentials or API keys: model traffic stays inside Deepkode, and activity requests/responses carry bounded JSON only (≤ 1 MiB per line). Provider failures surface as retryable activity errors; invalid model output is permanent.
+- **Token:** `DEEPKODE_FLOWKIT_ACTIVITY_TOKEN` is compared in constant time (SHA-256 digests) on every activity request; requests with a wrong token, version or handler are rejected without invoking the handler. Generate it per deployment (`openssl rand -hex 32`).
+- **Local mode interplay:** workflow starts require the same `confirm_local: true` (otherwise `409 LOCAL_CONFIRMATION_REQUIRED`) and the same workspace/lease admission as ordinary cards; branch tasks run through the same two text-file tools with **one writer per workspace** (executor concurrency is pinned to 1 in local mode). Cancellation aborts the mapped live DSH session and releases the workspace lease.
+- **Durable state:** the executor keeps all workflow state in its PostgreSQL schema (`FLOWKIT_POSTGRES_URL`/`FLOWKIT_SCHEMA`); Deepkode's SQLite holds only the card↔run linkage and per-operation session/evidence mappings (bounded JSON). No run state, tokens or prompts are written to the sockets beyond one request/response pair.
+- **Fixtures:** `bash scripts/run-flowkit-deepkode-integration.sh` proves the whole surface against a disposable `--rm` PostgreSQL 16 container, temp state, a mock loopback SSE provider and temp sockets, and removes every container/process/socket/directory in `finally`. Never point it at real project folders, real provider keys or a production database.
+
 ## Known limits
 
 - Single owner, no roles, no 2FA. Sessions are in memory (restart = sign in again).
