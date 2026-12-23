@@ -7,13 +7,19 @@ import { Modal } from '../Modal';
 import { Button } from '../Button';
 import { useUi } from '../../store/ui';
 import { useProjection, cardStatus, latestExecution, isPeakHour } from '../../store/projection';
-import { listProfiles, MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL, type Profile } from '../../api/client';
+import { listProfiles, MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL, startWorkflow, type Profile } from '../../api/client';
 import { StatusPill } from '../StatusPill';
 
 const KINDS: { value: string; label: string }[] = [
   { value: 'requirement', label: 'Requirement' },
   { value: 'bug', label: 'Defect' },
   { value: 'task', label: 'Task' },
+];
+
+/** Engine choice (plan Task 7): dsh is the default card engine; flowkit runs the pinned FlowKit workflow. */
+const ENGINES: { value: 'dsh' | 'flowkit'; label: string }[] = [
+  { value: 'dsh', label: 'DSH' },
+  { value: 'flowkit', label: 'FlowKit workflow' },
 ];
 
 export function NewTaskModal() {
@@ -27,6 +33,8 @@ export function NewTaskModal() {
 
   const [title, setTitle] = useState('');
   const [kind, setKind] = useState('task');
+  const [engine, setEngine] = useState<'dsh' | 'flowkit'>('dsh'); // plan Task 7: dsh default unchanged
+  const [submitError, setSubmitError] = useState('');
   const [presetId, setPresetId] = useState('');
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [description, setDescription] = useState('');
@@ -54,6 +62,8 @@ export function NewTaskModal() {
   useEffect(() => {
     if (!open) return;
     setConfirmLocal(false);
+    setEngine('dsh'); // every open starts on the default engine (existing behavior unchanged)
+    setSubmitError('');
   }, [open]);
 
   useEffect(() => {
@@ -65,6 +75,20 @@ export function NewTaskModal() {
     }).catch(() => setProfiles([]));
   }, [open, pid]);
 
+  /** Shared post-success reset: close the modal and clear the draft. */
+  const resetDraft = () => {
+    setOpen(false);
+    setTitle('');
+    setKind('task');
+    setDescription('');
+    setMilestone('');
+    setNote('');
+    setDepIds([]);
+    setCalibrate(false);
+    setBudget('');
+    setSubmitError('');
+  };
+
   const submit = async () => {
     if (!pid || !title.trim() || busy || (localMode && !confirmLocal)) return;
     setBusy(true);
@@ -72,6 +96,27 @@ export function NewTaskModal() {
     const desc = note.trim() ? (description.trim() ? `${description.trim()}
 
 Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
+    if (engine === 'flowkit') {
+      // FlowKit branch (plan Task 7): only after the existing local-mode confirmation rule.
+      // The draft is preserved on failure and the server error is shown inline.
+      try {
+        const r = await startWorkflow(pid, {
+          title: title.trim(),
+          description: desc || undefined,
+          confirm_local: localMode ? confirmLocal : undefined,
+        });
+        setBusy(false);
+        resetDraft();
+        toast('Workflow started: the FlowKit engine runs triage → assess → plan → branch tasks in the background');
+        void useProjection.getState().loadProject(pid);
+        void useProjection.getState().loadCard(r.card_id);
+        useUi.getState().openDetail(r.card_id); // close modal → open/links the workflow card
+      } catch (e) {
+        setBusy(false);
+        setSubmitError(e instanceof Error ? e.message : String(e)); // draft preserved
+      }
+      return;
+    }
     const cardId = await createCard(pid, {
       title: title.trim(),
       description: desc,
@@ -125,6 +170,24 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
           ))}
         </div>
       </div>
+      <div className="field">
+        <label>Engine</label>
+        <div className="kind-opts">
+          {ENGINES.map((e) => (
+            <span
+              key={e.value}
+              className={'kind-opt' + (engine === e.value ? ' active' : '')}
+              onClick={() => { setEngine(e.value); setSubmitError(''); }}
+            >{e.label}</span>
+          ))}
+        </div>
+        <div className="ph-hint2" style={{ marginTop: 4 }}>
+          {engine === 'flowkit'
+            ? 'Runs the pinned FlowKit engineering workflow (triage → assess → plan → branch tasks → synthesis). Preset / upstream / budget apply to the DSH engine only.'
+            : 'Default engine: creates a card whose first execution runs automatically.'}
+        </div>
+      </div>
+      {engine === 'dsh' ? (<>
       <div className="field">
         <label>Milestone (optional · P1 filter dimension; the attribute is stored now)</label>
         <input
@@ -189,11 +252,12 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
           </div>
         ) : null}
       </div>
+      </>) : null}
       <div className="field">
         <label>Requirement description</label>
         <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Optional: acceptance criteria / constraints / context (check calibration below to have the AI propose acceptance criteria)" />
       </div>
-      {!localMode ? <label className="calibrate-opt" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, margin: '4px 0 10px', cursor: 'pointer' }}>
+      {!localMode && engine === 'dsh' ? <label className="calibrate-opt" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, margin: '4px 0 10px', cursor: 'pointer' }}>
         <input type="checkbox" checked={calibrate} onChange={(e) => setCalibrate(e.target.checked)} />
         <span>Calibrate the requirement first (D1.7): the AI explores and proposes acceptance criteria → you confirm → written back automatically → then it runs</span>
       </label> : null}
@@ -208,6 +272,7 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
           </label>
         </div>
       ) : null}
+      {engine === 'dsh' ? (<>
       <div className="field">
         <label>Execution budget ¥ (optional · opt-in budget gate; overspending suspends it awaiting approval)</label>
         <input
@@ -222,13 +287,19 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
           </div>
         ) : null}
       </div>
+      </>) : null}
       <div className="field">
         <label>Notes (used as the first execution context)</label>
         <textarea rows={2} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Optional" />
       </div>
+      {submitError ? (
+        <div className="ph-hint2" style={{ border: '1px solid var(--red, #d33)', borderRadius: 8, padding: 8, margin: '8px 0 10px', fontSize: 12.5, color: 'var(--red, #d33)', wordBreak: 'break-word' }}>
+          ⚠ Workflow start failed: {submitError} —— the draft above is preserved; fix and retry.
+        </div>
+      ) : null}
       <div className="modal-actions">
         <Button variant="quiet" onClick={() => setOpen(false)}>Cancel</Button>
-        <Button variant="primary" disabled={!title.trim() || busy || (localMode && !confirmLocal)} onClick={submit}>{localMode ? 'Confirm and run locally' : 'Create and run'}</Button>
+        <Button variant="primary" disabled={!title.trim() || busy || (localMode && !confirmLocal)} onClick={submit}>{engine === 'flowkit' ? 'Start workflow' : (localMode ? 'Confirm and run locally' : 'Create and run')}</Button>
       </div>
     </Modal>
   );

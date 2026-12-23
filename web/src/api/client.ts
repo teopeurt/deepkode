@@ -99,6 +99,61 @@ export async function createCard(pid: string, input: CreateCardInput): Promise<{
   return (await res.json()) as { card_id: string; session_id: string };
 }
 
+// ---------- FlowKit workflows (plan Task 7; spec §6 "API and UI") ----------
+// The wire contract lives in workflow-client.mjs (dependency-free JS, exercised by
+// node --test with a stubbed fetch); these typed wrappers are the surface the UI imports.
+// @ts-expect-error workflow-client.mjs ships no type declarations (allowJs is off by design)
+import { startWorkflowRequest, getWorkflowRequest, cancelWorkflowRequest } from './workflow-client.mjs';
+
+/** One branch/plan task row from a FlowKit run snapshot (tolerant: FlowKit owns the shape). */
+export interface WorkflowTask {
+  id?: string;
+  title?: string;
+  agent?: string;
+  status?: string;
+  summary?: string;
+  [k: string]: unknown;
+}
+
+/** Workflow summary attached to a card (GET /api/cards/:id carries it when a run is linked). */
+export interface WorkflowSummary {
+  run_id: string;
+  card_id: string;
+  status: string;
+  stage: string;
+  tasks?: WorkflowTask[];
+}
+
+/** GET /api/workflows/:runId —— Deepkode linkage + latest FlowKit snapshot (stage/status/tasks). */
+export interface WorkflowRunDetail extends WorkflowSummary {
+  project_id?: string;
+  /** Full latest FlowKit run snapshot (bounded JSON; FlowKit-owned). */
+  workflow?: Record<string, unknown>;
+}
+
+/** POST /api/projects/:pid/workflows body (local mode requires confirm_local). */
+export interface StartWorkflowInput {
+  title: string;
+  description?: string;
+  confirm_local?: boolean;
+}
+
+/** Start a FlowKit workflow card → 202 {card_id, run_id} (work continues in the background). */
+export async function startWorkflow(pid: string, input: StartWorkflowInput): Promise<{ card_id: string; run_id: string }> {
+  return (await startWorkflowRequest(pid, input)) as { card_id: string; run_id: string };
+}
+
+/** GET /api/workflows/:runId —— workflow run detail. */
+export function getWorkflow(runId: string): Promise<WorkflowRunDetail> {
+  return getWorkflowRequest(runId) as Promise<WorkflowRunDetail>;
+}
+
+/** POST /api/workflows/:runId/cancel —— cancel the run (FlowKit marks cancelled first, late work is fenced). */
+export async function cancelWorkflow(runId: string): Promise<boolean> {
+  const r = (await cancelWorkflowRequest(runId)) as { ok?: boolean };
+  return r.ok === true;
+}
+
 /** POST /api/cards/:cardId/status —— mark status manually (state machine design: drag / manually mark done / failed / to-do) */
 export async function markStatus(cardId: string, status: 'Done' | 'Failed' | 'Pending'): Promise<boolean> {
   const res = await fetch(BASE + '/cards/' + encodeURIComponent(cardId) + '/status', {

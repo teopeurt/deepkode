@@ -135,6 +135,8 @@ export interface CardState {
   created_at?: number;
   execution_count?: number;
   project_id?: string;
+  /** FlowKit workflow summary (GET /api/cards/:id carries it when a run is linked; null otherwise) */
+  workflow?: api.WorkflowSummary | null;
 }
 
 export interface Project {
@@ -327,6 +329,8 @@ interface ProjectionState {
   /** Mark status manually (drag / manually mark done / failed / to-do) */
   markCardStatus: (cardId: string, status: 'Done' | 'Failed' | 'Pending') => Promise<boolean>;
   cancelTask: (sid: string) => Promise<boolean>;
+  /** Cancel a linked FlowKit workflow run (POST /api/workflows/:runId/cancel) */
+  cancelWorkflow: (runId: string) => Promise<boolean>;
   postComment: (sid: string, text: string) => Promise<boolean>;
   /** Register a project explicitly (POST /api/projects) → refresh the project list → return the registration result */
   registerProject: (path: string, name?: string) => Promise<Project | null>;
@@ -633,6 +637,17 @@ export const useProjection = create<ProjectionState>((set, get) => ({
   cancelTask: async (sid) => {
     try {
       const ok = await api.cancelTask(sid);
+      if (ok) set((s) => ({ revision: s.revision + 1 }));
+      return ok;
+    } catch (e) {
+      set({ error: e instanceof Error ? e.message : String(e) });
+      return false;
+    }
+  },
+
+  cancelWorkflow: async (runId) => {
+    try {
+      const ok = await api.cancelWorkflow(runId);
       if (ok) set((s) => ({ revision: s.revision + 1 }));
       return ok;
     } catch (e) {

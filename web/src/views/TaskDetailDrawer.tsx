@@ -6,7 +6,7 @@
 // offset time; tool rows merge call+result (name / success / argument details / duration); a cost block + streaming tail at the bottom.
 import { useEffect, useRef, useState } from 'react';
 import { useUi, writeHash, openSession, type DrawerTab } from '../store/ui';
-import { listApprovals, decideApproval, getMetrics, MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL } from '../api/client';
+import { listApprovals, decideApproval, getMetrics, getWorkflow, MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL, type WorkflowRunDetail } from '../api/client';
 import {
   useProjection, effectiveStatus, cardStatus, cardUnmet, waitingLabel, fmtTime,
   latestExecution, executionList,
@@ -29,6 +29,9 @@ const TABS: { id: DrawerTab; label: string }[] = [
   { id: 'trajectory', label: 'Trajectory' },
   { id: 'log', label: 'Log' },
 ];
+
+/** FlowKit terminal statuses (mirrors TERMINAL_STATUSES in dsh/rc3/deepkode-flowkit.js). */
+const WF_TERMINAL = new Set(['Completed', 'Failed', 'Cancelled', 'Terminated']);
 
 export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string }) {
   const tab = useUi((s) => s.tab);
@@ -96,6 +99,26 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
     if (sid) void useProjection.getState().loadTask(sid);
   }, [sid]);
 
+  // FlowKit workflow panel state (plan Task 7): card.workflow is set when a run is linked (GET /api/cards/:id).
+  const wfSummary = card?.workflow ?? null;
+  const [wfDetail, setWfDetail] = useState<WorkflowRunDetail | null>(null);
+  const [wfError, setWfError] = useState('');
+  const [wfReload, setWfReload] = useState(0);
+  useEffect(() => {
+    if (!wfSummary?.run_id) { setWfDetail(null); setWfError(''); return; }
+    let alive = true;
+    const load = () => {
+      getWorkflow(wfSummary.run_id)
+        .then((d) => { if (alive) { setWfDetail(d); setWfError(''); } })
+        .catch((e) => { if (alive) setWfError(e instanceof Error ? e.message : String(e)); });
+    };
+    load();
+    // Poll while the drawer is open: the run progresses in the background (driver-driven).
+    const timer = window.setInterval(load, 5000);
+    return () => { alive = false; window.clearInterval(timer); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wfSummary?.run_id, wfReload]);
+
   const setTab = (t: DrawerTab) => {
     useUi.getState().setRoute({ tab: t });
     writeHash(pid, useUi.getState().view, cardId, t);
@@ -153,6 +176,19 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
     if (!online) { toast('Control actions are disabled while disconnected'); return; }
     const ok = await useProjection.getState().cancelTask(sid);
     toast(ok ? 'Stop sent (POST cancel)' : 'Stop failed');
+  };
+
+  // Cancel the linked FlowKit workflow run (plan Task 7): FlowKit marks cancelled first, late work is fenced.
+  const cancelWorkflowRun = async () => {
+    const runId = wfSummary?.run_id ?? wfDetail?.run_id;
+    if (!runId) return;
+    if (!online) { toast('Control actions are disabled while disconnected'); return; }
+    const ok = await useProjection.getState().cancelWorkflow(runId);
+    toast(ok ? 'Cancel sent (workflow)' : 'Workflow cancel failed');
+    if (ok) {
+      setWfReload((n) => n + 1);
+      void useProjection.getState().loadCard(cardId); // refresh the card's workflow summary
+    }
   };
 
   const sendComment = async (text: string) => {
@@ -338,6 +374,38 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
         <div className="criteria-bar">
           <span className="criteria-label">Acceptance criteria</span>
           <code className="criteria-text">{card.criteria}</code>
+        </div>
+      ) : null}
+
+      {/* FlowKit workflow panel (plan Task 7): compact stage/status/task rows + cancel for a linked run.
+          Only rendered when a workflow run is linked; the existing execution panels are untouched. */}
+      {wfSummary ? (
+        <div className="workflow-panel" style={{ border: '1px solid var(--line2)', borderRadius: 8, padding: '8px 10px', margin: '8px 0', fontSize: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <strong>⚙ FlowKit workflow</strong>
+            <span className="tag">{wfDetail?.status ?? wfSummary.status}</span>
+            <span className="tag">stage · {wfDetail?.stage ?? wfSummary.stage}</span>
+            {!WF_TERMINAL.has(wfDetail?.status ?? wfSummary.status) ? (
+              <Button mini variant="ghost" onClick={cancelWorkflowRun} disabled={!online} title="Cancel the FlowKit run (FlowKit marks cancelled first; late work is fenced)">⏹ Cancel workflow</Button>
+            ) : null}
+          </div>
+          {wfError ? <div style={{ color: 'var(--yellow)', marginTop: 4 }}>Workflow detail unavailable: {wfError}</div> : null}
+          {(wfDetail?.tasks?.length ?? 0) > 0 ? (
+            <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+              {wfDetail!.tasks!.slice(0, 12).map((t, i) => (
+                <li key={t.id ?? i} style={{ margin: '2px 0' }}>
+                  <code>{t.id ?? `task-${i + 1}`}</code>
+                  {t.agent ? <span style={{ color: 'var(--text3)' }}> · {t.agent}</span> : null}
+                  {t.status ? <span className="tag" style={{ marginLeft: 6 }}>{t.status}</span> : null}
+                </li>
+              ))}
+              {(wfDetail!.tasks!.length ?? 0) > 12 ? (
+                <li style={{ color: 'var(--text3)' }}>… {wfDetail!.tasks!.length - 12} more</li>
+              ) : null}
+            </ul>
+          ) : (
+            <div style={{ color: 'var(--text3)', marginTop: 4 }}>No branch tasks yet (triage → assess → plan run first).</div>
+          )}
         </div>
       ) : null}
 
