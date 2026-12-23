@@ -15,6 +15,12 @@ export const name = 'deepkode-tasks'
 // Core services only; optional collaborators (agentPresets, storage, worktree, KB) stay behind ctx.get().
 export const inject = ['agents', 'sessions', 'llm', 'sessionData', 'deepkodeBoard', 'deepkodeStorage']
 
+// Workflow activities run behind the FlowKit activity bridge, whose own wait
+// budget defaults to 30 minutes; the agent timeout stays under it so a hung
+// session surfaces as a typed retryable error instead of a bridge timeout.
+const DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS = 25 * 60 * 1000
+
+
 export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, localMode = false, localRoots, localProtectedPaths } = {}) {
   const { agents, sessions } = ctx
   const board = ctx.get('deepkodeBoard')
@@ -272,6 +278,88 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
       return { sid, status: t?.status ?? 'unknown', reply: extractTaskReply(t) }
     },
 
+    /**
+     * Internal workflow-agent runner (plan Task 6): create one DSH session the
+     * same way createTask does, send a single prompt, wait for idle (bounded by
+     * maxTurns idle cycles and timeoutMs), and return the final assistant text
+     * plus parsed JSON and, in local mode, the recorded workspace file changes.
+     * It never creates cards or board/execution rows (the workflow card already
+     * exists), never alters createTask semantics, and never runs shell tools:
+     * local mode gets only the existing scoped read/write workspace tools.
+     */
+    async runWorkflowAgent({
+      cwd, prompt, projectId, cardId, confirmLocal = false,
+      purpose = 'workflow-step', modelSelection, maxTurns = 1,
+      timeoutMs = DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS,
+    } = {}) {
+      if (typeof prompt !== 'string' || prompt.trim().length === 0) {
+        throw localError('runWorkflowAgent requires a nonempty prompt', 'WORKFLOW_AGENT_INVALID')
+      }
+      const timeout = Number(timeoutMs)
+      if (!Number.isFinite(timeout) || timeout <= 0) {
+        throw localError('runWorkflowAgent timeoutMs must be a positive number', 'WORKFLOW_AGENT_INVALID')
+      }
+      const selectedRoute = modelSelection ?? readProjectModel(projectId)
+      if (selectedRoute && !await modelIsConfigured(selectedRoute)) {
+        throw Object.assign(new Error('model is not configured'), { code: 'MODEL_NOT_CONFIGURED', retryable: true })
+      }
+      const sid = SessionId(`task-${randomUUID().slice(0, 12)}`)
+      let localWorkspace = null
+      if (localMode) {
+        const project = projectId
+          ? board?.projection?.projects?.[projectId]
+          : Object.values(board?.projection?.projects ?? {}).find((p) => p.path && p.path === cwd)
+        if (!project) throw localError('A registered project is required for local runs', 'LOCAL_WORKSPACE_REJECTED')
+        localWorkspace = localPolicy.assertWorkspace(project.path)
+        if (cwd && localPolicy.assertWorkspace(cwd) !== localWorkspace) {
+          throw localError('Workflow agents use the registered project workspace, not a proposed subdirectory', 'LOCAL_WORKSPACE_REJECTED')
+        }
+        if (confirmLocal !== true) {
+          throw localError('Confirm editing the original local directory before starting a file-capable workflow run', 'LOCAL_CONFIRMATION_REQUIRED')
+        }
+      }
+      const turns = Math.max(1, Number(maxTurns) || 1)
+      let localLease = null
+      let leaseWatched = false
+      let agent = null
+      try {
+        if (localWorkspace) {
+          ensureLocalAdapter(sid, localWorkspace)
+          localLease = localRuns.acquire(localWorkspace, sid)
+        }
+        const created = await agents.create({
+          sessionId: sid,
+          meta: { cwd: localWorkspace ?? cwd },
+          agentOptions: selectedRoute ?? defaultRoute,
+          setup: async (agentCtx, createdAgent) => {
+            if (localWorkspace) {
+              mountLocalFileTools(agentCtx, ensureLocalAdapter(sid, localWorkspace), { sid, workspace: localWorkspace, runs: localRuns, agent: createdAgent })
+            }
+          },
+        })
+        agent = created.agent
+        if (selectedRoute) agent.model.select(selectedRoute)
+        agent.followup(createUserMessage({
+          content: [{ type: 'text', text: prompt }],
+          source: { kind: 'user' },
+        }))
+        if (localLease) { releaseWhenIdle(agent, localWorkspace, sid, localLease); leaseWatched = true }
+        await awaitAgentIdle(agent, sid, turns, timeout)
+        const events = await agent.session.readEvents()
+        const text = extractAssistantText(events)
+        console.log(`[deepkode-tasks] workflow agent ${sid} purpose=${purpose} cwd=${localWorkspace ?? cwd ?? '-'} finished`)
+        return {
+          sid,
+          text,
+          json: parseLooseJson(text),
+          changes: localWorkspace ? (localRuns.loadEvidence(sid)?.changes ?? []) : undefined,
+        }
+      } catch (error) {
+        if (localLease && !leaseWatched) localRuns.release(localWorkspace, sid, localLease)
+        throw error
+      }
+    },
+
     readProjectModel,
     async saveProjectModel(pid, route) {
       if (route && !await modelIsConfigured(route)) return false
@@ -317,6 +405,71 @@ function extractAssistantText(events) {
       .join('')
   }
   return text.trim()
+}
+
+/**
+ * Parse a JSON object out of a model reply: direct JSON first, then the first
+ * ```json fenced block. Returns undefined when no parseable JSON is present;
+ * callers treat that as a non-retryable invalid-output error.
+ */
+export function parseLooseJson(text) {
+  if (typeof text !== 'string') return undefined
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  try { return JSON.parse(trimmed) } catch { /* fall through */ }
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/)
+  if (fenced) {
+    try { return JSON.parse(fenced[1].trim()) } catch { /* fall through */ }
+  }
+  return undefined
+}
+
+/**
+ * Wait for a workflow agent to go idle, bounded by maxTurns idle cycles and a
+ * wall-clock deadline. Cancels the agent and throws typed errors on timeout,
+ * cancellation, or agent failure (provider errors stay retryable).
+ */
+async function awaitAgentIdle(agent, sid, maxTurns, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  const timedOut = (reason) => Object.assign(
+    new Error(`workflow agent ${sid} ${reason}`),
+    { code: 'WORKFLOW_AGENT_TIMEOUT', retryable: true },
+  )
+  for (let turn = 0; turn < maxTurns; turn++) {
+    if (typeof agent.whenIdle === 'function') {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        try { agent.cancel('workflow-agent-timeout') } catch { /* already gone */ }
+        throw timedOut(`did not go idle within ${timeoutMs}ms`)
+      }
+      const finished = await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(false), remaining)
+        if (typeof timer.unref === 'function') timer.unref()
+        Promise.resolve(agent.whenIdle()).then(
+          () => { clearTimeout(timer); resolve(true) },
+          (error) => { clearTimeout(timer); reject(error) },
+        )
+      })
+      if (!finished) {
+        try { agent.cancel('workflow-agent-timeout') } catch { /* already gone */ }
+        throw timedOut(`did not go idle within ${timeoutMs}ms`)
+      }
+    }
+    if (agent.status === 'cancelled') {
+      throw Object.assign(new Error(`workflow agent ${sid} was cancelled`), { code: 'WORKFLOW_AGENT_CANCELLED', retryable: false })
+    }
+    if (agent.lastError || agent.status === 'error') {
+      const cause = agent.lastError
+      throw Object.assign(
+        new Error(`workflow agent ${sid} failed${cause ? `: ${cause.message}` : ''}`),
+        { code: 'WORKFLOW_AGENT_FAILED', retryable: cause ? cause.retryable !== false : true },
+      )
+    }
+    const status = agent.status
+    if (status !== 'working' && status !== 'busy') return
+  }
+  try { agent.cancel('workflow-agent-turn-limit') } catch { /* already gone */ }
+  throw timedOut(`exceeded the ${maxTurns}-turn limit`)
 }
 
 /** Extract the last Text activity from a projection TaskState. */
