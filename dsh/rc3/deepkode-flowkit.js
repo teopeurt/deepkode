@@ -1,0 +1,420 @@
+// [deepkode] FlowKit workflow service plugin (plan Task 5).
+//
+// Owns the Deepkode side of the FlowKit integration: workflow card creation +
+// linkage rows, the bounded background driver loop per run, the activity
+// callback bridge lifecycle, and the workflow service consumed by deepkode-api.
+//
+// Service `deepkodeFlowkit`:
+//   available() -> boolean                    (integration on + configuration complete)
+//   startWorkflow({project, cardId, title, description, confirmLocal, activities?}) -> {runId, cardId}
+//   getWorkflow(runId) -> detail              (throws FLOWKIT_NOT_FOUND)
+//   cancelWorkflow(runId) -> detail
+//   resumeActiveWorkflows() -> count          (restart drivers for nonterminal rows)
+//   stop()                                    (drivers first, then bridge + client)
+//
+// Configuration (env, see spec §6; composition config only carries serializable
+// fields — activities/handlers are NEVER passed through composition YAML/JSON):
+//   DEEPKODE_FLOWKIT_SOCKET                    — integration off when unset
+//   DEEPKODE_FLOWKIT_ACTIVITY_SOCKET           — default <DEEPKODE_DB dir>/flowkit-activity.sock
+//   DEEPKODE_FLOWKIT_ACTIVITY_TOKEN            — required when enabled
+//   DEEPKODE_FLOWKIT_NAMESPACE                 — default deepkode
+//   DEEPKODE_FLOWKIT_HANDLER_REGISTRY_VERSION  — default deepkode-v1
+//   DEEPKODE_FLOWKIT_WORKER                    — default deepkode-node
+//
+// Activity handlers are resolved in this order: config.activities (tests inject
+// createScriptedActivities(...)), an injected activitiesFactory, otherwise a
+// dynamic import of ./flowkit-activities.js → createFlowkitActivities(...).
+// If no implementation is available, startWorkflow returns a typed
+// FLOWKIT_ACTIVITIES_MISSING error (no scripted production default exists).
+import { randomUUID } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import { createFlowKitClient } from './flowkit-client.mjs'
+import { createFlowkitActivityBridge } from './flowkit-activity-bridge.js'
+import { FLOWKIT_DEFINITION_JSON } from './flowkit-definition.js'
+
+export const name = 'deepkode-flowkit'
+export const inject = ['deepkodeBoard', 'deepkodeStorage', 'deepkodeTasks']
+
+const TERMINAL_STATUSES = new Set(['Completed', 'Failed', 'Cancelled', 'Terminated'])
+
+const flowkitError = (message, code) => Object.assign(new Error(message), { code })
+
+/** First defined/nonempty value; composition config passes nulls for unset env. */
+const pick = (...values) => values.find((v) => v !== undefined && v !== null && v !== '') ?? null
+
+function defaultActivitySocket() {
+  const dbPath = process.env.DEEPKODE_DB ?? 'deepkode.sqlite'
+  return join(dirname(dbPath), 'flowkit-activity.sock')
+}
+
+function normalizeConfig(config = {}) {
+  const socket = pick(config.socket, process.env.DEEPKODE_FLOWKIT_SOCKET)
+  return {
+    socket,
+    activitySocket: pick(config.activitySocket, process.env.DEEPKODE_FLOWKIT_ACTIVITY_SOCKET) ?? defaultActivitySocket(),
+    activityToken: pick(config.activityToken, process.env.DEEPKODE_FLOWKIT_ACTIVITY_TOKEN),
+    namespace: pick(config.namespace, process.env.DEEPKODE_FLOWKIT_NAMESPACE) ?? 'deepkode',
+    handlerRegistryVersion: pick(config.handlerRegistryVersion, process.env.DEEPKODE_FLOWKIT_HANDLER_REGISTRY_VERSION) ?? 'deepkode-v1',
+    worker: pick(config.worker, process.env.DEEPKODE_FLOWKIT_WORKER) ?? 'deepkode-node',
+    localMode: Boolean(config.localMode),
+    clientTimeoutMs: Number(config.clientTimeoutMs ?? 60_000),
+  }
+}
+
+/** Tolerant task extraction from a FlowKit run snapshot (tasks may live on the run or inside branch plans). */
+function extractTasks(run) {
+  if (!run || typeof run !== 'object') return []
+  if (Array.isArray(run.tasks)) return run.tasks
+  const out = []
+  const branches = run.branches
+  if (branches && typeof branches === 'object') {
+    for (const branch of Object.values(branches)) {
+      const tasks = branch?.tasks ?? branch?.plan?.tasks
+      if (Array.isArray(tasks)) out.push(...tasks)
+    }
+  }
+  return out
+}
+
+/**
+ * Build the workflow service. Tests instantiate this directly with injected
+ * fakes (clientFactory/activities/createBridge); production goes through
+ * apply(), which only ever passes serializable composition config.
+ */
+export function createFlowkitService({
+  board,
+  storage,
+  tasks,
+  config = {},
+  clientFactory,
+  activities,
+  activitiesFactory,
+  createBridge,
+  activityContext,
+  pollDelayMs = 100,
+  maxIdleCycles = 60,
+} = {}) {
+  if (!board) throw new TypeError('createFlowkitService: board is required')
+  if (!storage) throw new TypeError('createFlowkitService: storage is required')
+
+  const cfg = normalizeConfig(config)
+  const client = (cfg.socket && cfg.activityToken)
+    ? (clientFactory ?? ((options) => createFlowKitClient(options)))({
+        socketPath: cfg.socket,
+        timeoutMs: cfg.clientTimeoutMs,
+      })
+    : null
+
+  const drivers = new Map() // run_id -> settled driver promise
+  const cancelledRuns = new Set()
+  let serviceStopped = false
+  let bridge = null
+
+  const namespace = () => cfg.namespace
+  const isStopped = (runId) => serviceStopped || cancelledRuns.has(runId)
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+  const available = () => Boolean(cfg.socket && cfg.activityToken && client)
+
+  function assertAvailable() {
+    if (!cfg.socket) throw flowkitError('FlowKit executor is unavailable (DEEPKODE_FLOWKIT_SOCKET is not set)', 'FLOWKIT_UNAVAILABLE')
+    if (!cfg.activityToken) throw flowkitError('FlowKit integration is enabled but DEEPKODE_FLOWKIT_ACTIVITY_TOKEN is missing', 'FLOWKIT_UNAVAILABLE')
+    if (!client) throw flowkitError('FlowKit client is unavailable', 'FLOWKIT_UNAVAILABLE')
+  }
+
+  /** Resolve activity handlers: injected map → injected factory → dynamic import (production). */
+  async function resolveActivities(injectedActivities) {
+    if (injectedActivities) return injectedActivities
+    if (activities) return activities
+    const factory = activitiesFactory ?? (async () => {
+      const mod = await import('./flowkit-activities.js')
+      if (typeof mod.createFlowkitActivities !== 'function') return null
+      return mod.createFlowkitActivities(activityContext ?? {})
+    })
+    return factory()
+  }
+
+  /** Start the activity callback bridge once, before any run reaches the executor. */
+  async function ensureBridge(handlers) {
+    if (bridge) return bridge
+    const factory = createBridge ?? ((options) => createFlowkitActivityBridge(options))
+    bridge = factory({ socketPath: cfg.activitySocket, token: cfg.activityToken, handlers })
+    await bridge.start()
+    return bridge
+  }
+
+  async function persistSnapshot(runId, run) {
+    if (!run || typeof run !== 'object') return
+    const row = storage.getWorkflowRun(runId)
+    storage.updateWorkflowRun(runId, {
+      status: run.status ?? row?.status ?? 'Running',
+      stage: run.stage ?? row?.stage ?? '',
+      run_json: JSON.stringify(run),
+    })
+  }
+
+  async function failRun(runId, error) {
+    const row = storage.getWorkflowRun(runId)
+    if (!row || TERMINAL_STATUSES.has(row.status)) return
+    storage.updateWorkflowRun(runId, {
+      status: 'Failed',
+      stage: row.stage,
+      run_json: JSON.stringify({ status: 'Failed', error: String(error?.message ?? error) }),
+    })
+  }
+
+  /** Driver loop per plan Task 5: poll status → persist → work → tick + backoff. */
+  async function drive(runId) {
+    let idle = 0
+    while (!isStopped(runId)) {
+      const { run } = await client.status({ namespace: cfg.namespace, runId })
+      await persistSnapshot(runId, run)
+      if (TERMINAL_STATUSES.has(run?.status)) return
+      const w = await client.work({ namespace: cfg.namespace, runId, worker: cfg.worker })
+      if (w?.run) await persistSnapshot(runId, w.run)
+      if (w?.worked) { idle = 0; continue }
+      if (isStopped(runId)) return
+      idle += 1
+      if (idle > maxIdleCycles) {
+        await failRun(runId, flowkitError('workflow stalled: no executable work within the retry window', 'FLOWKIT_STALLED'))
+        return
+      }
+      const t = await client.tick({ namespace: cfg.namespace, runId })
+      if (t?.run) await persistSnapshot(runId, t.run)
+      await delay(pollDelayMs)
+    }
+  }
+
+  function launchDriver(runId, start) {
+    if (drivers.has(runId)) return drivers.get(runId)
+    const promise = (start ? start() : Promise.resolve())
+      .then(() => drive(runId))
+      .catch((error) => failRun(runId, error))
+    drivers.set(runId, promise)
+    return promise
+  }
+
+  async function startWorkflow({ project, cardId, title, description, confirmLocal, activities: injectedActivities } = {}) {
+    assertAvailable()
+    const pid = project?.id
+    if (!pid) throw flowkitError('a registered project is required to start a workflow', 'FLOWKIT_INVALID_REQUEST')
+    if (cfg.localMode) {
+      if (confirmLocal !== true) {
+        throw flowkitError('Confirm editing the original local directory before starting a workflow card', 'LOCAL_CONFIRMATION_REQUIRED')
+      }
+      // Existing local-mode preflight: workspace/overlap/lease checks before any card or run exists.
+      tasks.assertLocalCardReady({ project_id: pid })
+    }
+    const handlers = await resolveActivities(injectedActivities)
+    if (!handlers) {
+      throw flowkitError('FlowKit activity handlers are not available (no createFlowkitActivities implementation)', 'FLOWKIT_ACTIVITIES_MISSING')
+    }
+
+    // Card + linkage: duplicate check first (linkage is authoritative), then look up the card.
+    let card
+    if (cardId) {
+      if (storage.getWorkflowRunByCard(cfg.namespace, cardId)) {
+        throw flowkitError(`a workflow already exists for card '${cardId}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+      card = board.projection.projects?.[pid]?.cards?.[cardId]
+      if (!card) throw flowkitError(`card '${cardId}' not in project '${pid}'`, 'FLOWKIT_INVALID_REQUEST')
+    } else {
+      const created = Date.now()
+      const newId = `c-${created.toString(36)}-${randomUUID().slice(0, 4)}`
+      card = {
+        id: newId,
+        title: title ?? '(untitled)',
+        description: description ?? '',
+        kind: 'workflow',
+        milestone: null,
+        criteria: null,
+        deps: [],
+        created_at: created,
+      }
+      board.ensureCard(pid, card)
+      storage.upsertCard({
+        id: newId, project_id: pid, title: card.title, description: card.description,
+        kind: 'workflow', milestone: null, criteria: null, deps: [], budget: null, created_at: created,
+      })
+    }
+
+    await ensureBridge(handlers)
+
+    const runId = `wf-${randomUUID()}`
+    try {
+      storage.createWorkflowRun({
+        run_id: runId, namespace: cfg.namespace, card_id: card.id, project_id: pid,
+        status: 'Starting', stage: 'triage', run_json: '{}',
+        context_json: JSON.stringify({
+          projectId: pid, cardId: card.id, title: title ?? '', description: description ?? '',
+          localMode: cfg.localMode, handlerRegistryVersion: cfg.handlerRegistryVersion,
+        }),
+      })
+    } catch (error) {
+      if (/UNIQUE/.test(String(error?.message))) {
+        throw flowkitError(`a workflow already exists for card '${card.id}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+      throw error
+    }
+
+    // startKernel + driver run in the background: the caller (HTTP handler) is
+    // never blocked on triage/assessment activities. Failures after acceptance
+    // land on the run as Failed and are visible via getWorkflow.
+    const subject = {
+      projectId: pid,
+      cardId: card.id,
+      workspace: project.path ?? null,
+      title: title ?? '',
+      description: description ?? '',
+      maxAssessRounds: 3,
+      localMode: cfg.localMode,
+      handlerRegistryVersion: cfg.handlerRegistryVersion,
+    }
+    launchDriver(runId, () => client.startKernel({
+      namespace: cfg.namespace,
+      runId,
+      definitionJson: FLOWKIT_DEFINITION_JSON,
+      inputJson: JSON.stringify(subject),
+    }).then((started) => persistSnapshot(runId, started?.run)))
+    return { runId, cardId: card.id }
+  }
+
+  async function getWorkflow(runId) {
+    const row = storage.getWorkflowRun(runId)
+    if (!row) throw flowkitError(`workflow run '${runId}' not found`, 'FLOWKIT_NOT_FOUND')
+    let run
+    try { run = JSON.parse(row.run_json) } catch { run = {} }
+    if (client) {
+      try {
+        const { run: live } = await client.status({ namespace: cfg.namespace, runId })
+        if (live) {
+          run = live
+          await persistSnapshot(runId, live)
+        }
+      } catch {
+        // executor unavailable: fall back to the persisted snapshot
+      }
+    }
+    return {
+      run_id: row.run_id,
+      card_id: row.card_id,
+      project_id: row.project_id,
+      status: run?.status ?? row.status,
+      stage: run?.stage ?? row.stage,
+      tasks: extractTasks(run),
+      workflow: run ?? {},
+    }
+  }
+
+  async function cancelWorkflow(runId) {
+    const row = storage.getWorkflowRun(runId)
+    if (!row) throw flowkitError(`workflow run '${runId}' not found`, 'FLOWKIT_NOT_FOUND')
+    assertAvailable()
+    // Fence the driver first: an in-flight loop exits before its next call.
+    cancelledRuns.add(runId)
+    let run
+    try {
+      ({ run } = await client.cancel({ namespace: cfg.namespace, runId }))
+    } catch (error) {
+      cancelledRuns.delete(runId)
+      throw error
+    }
+    if (run) await persistSnapshot(runId, run)
+    else storage.updateWorkflowRun(runId, { status: 'Cancelled' })
+    const updated = storage.getWorkflowRun(runId)
+    let workflow
+    try { workflow = JSON.parse(updated.run_json) } catch { workflow = {} }
+    return {
+      run_id: updated.run_id,
+      card_id: updated.card_id,
+      project_id: updated.project_id,
+      status: updated.status,
+      stage: updated.stage,
+      workflow,
+    }
+  }
+
+  /** Restart drivers for nonterminal linkage rows; mark runs the executor lost as orphaned. */
+  async function resumeActiveWorkflows() {
+    if (!available()) return 0
+    let resumed = 0
+    for (const row of storage.listWorkflowRuns()) {
+      if (TERMINAL_STATUSES.has(row.status) || drivers.has(row.run_id)) continue
+      try {
+        const { run } = await client.status({ namespace: cfg.namespace, runId: row.run_id })
+        await persistSnapshot(row.run_id, run)
+        if (TERMINAL_STATUSES.has(run?.status)) continue
+        launchDriver(row.run_id)
+        resumed += 1
+      } catch (error) {
+        if (error?.code === 5 || /not found/i.test(String(error?.message))) {
+          // Orphaned: the executor no longer knows this run.
+          storage.updateWorkflowRun(row.run_id, {
+            status: 'Failed',
+            stage: row.stage,
+            run_json: JSON.stringify({ status: 'Failed', error: `orphaned: FlowKit executor lost run ${row.run_id}` }),
+          })
+        } else {
+          console.warn(`[deepkode-flowkit] resume skipped run ${row.run_id}: ${error?.message ?? error}`)
+        }
+      }
+    }
+    return resumed
+  }
+
+  async function stop() {
+    serviceStopped = true
+    // Stop drivers first, then the bridge and client; stop() removes the socket file.
+    await Promise.allSettled([...drivers.values()])
+    drivers.clear()
+    cancelledRuns.clear()
+    if (bridge) {
+      try { await bridge.stop() } catch (error) {
+        console.warn(`[deepkode-flowkit] bridge stop failed: ${error?.message ?? error}`)
+      }
+      bridge = null
+    }
+    try { client?.close() } catch { /* already closed */ }
+  }
+
+  /** Test seam: resolves when the background driver chain for runId settles. */
+  function driverSettled(runId) {
+    return drivers.get(runId) ?? Promise.resolve()
+  }
+
+  return {
+    available,
+    namespace,
+    startWorkflow,
+    getWorkflow,
+    cancelWorkflow,
+    resumeActiveWorkflows,
+    stop,
+    driverSettled,
+  }
+}
+
+export function apply(ctx, config = {}) {
+  const board = ctx.get('deepkodeBoard')
+  const storage = ctx.get('deepkodeStorage')?.storage
+  const tasks = ctx.get('deepkodeTasks')
+  const service = createFlowkitService({
+    board,
+    storage,
+    tasks,
+    config,
+    activityContext: {
+      ctx,
+      localMode: Boolean(config.localMode),
+      getProject: (pid) => board?.projection?.projects?.[pid],
+      board,
+      storage,
+      tasks,
+      handlerRegistryVersion: pick(config.handlerRegistryVersion, process.env.DEEPKODE_FLOWKIT_HANDLER_REGISTRY_VERSION) ?? 'deepkode-v1',
+    },
+  })
+  ctx.provide('deepkodeFlowkit', service)
+  console.log(`[deepkode-flowkit] workflow service provided: deepkodeFlowkit (integration ${service.available() ? 'enabled' : 'disabled'})`)
+}
+
+export default { name, inject, apply }

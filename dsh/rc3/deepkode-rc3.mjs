@@ -49,6 +49,18 @@ dsh('session-title',{fallbackMaxWords:5,fallbackMaxBytes:40,maxTitleBytes:60})
 for(const id of ['board','persist','kb'])hm(id,id==='kb'?localConfig:{})
 if(!localMode)for(const id of ['worktree','acceptance','approval'])hm(id)
 hm('tasks',{defaultRoute:providers?.defaultRoute,...localConfig})
+// FlowKit workflow service (plan Task 5): off unless DEEPKODE_FLOWKIT_SOCKET is set.
+// Only serializable env fields cross the composition; activities resolve in the
+// plugin via dynamic import (functions never serialize through YAML/JSON).
+hm('flowkit',{
+ ...localConfig,
+ socket:process.env.DEEPKODE_FLOWKIT_SOCKET??null,
+ activitySocket:process.env.DEEPKODE_FLOWKIT_ACTIVITY_SOCKET??null,
+ activityToken:process.env.DEEPKODE_FLOWKIT_ACTIVITY_TOKEN??null,
+ namespace:process.env.DEEPKODE_FLOWKIT_NAMESPACE??null,
+ handlerRegistryVersion:process.env.DEEPKODE_FLOWKIT_HANDLER_REGISTRY_VERSION??null,
+ worker:process.env.DEEPKODE_FLOWKIT_WORKER??null,
+})
 add('model-routes','./model-routes.js');hm('api',localConfig)
 // app-boot resolves relative plugins from the config's directory. Keep the
 // generated file with the runtime modules, and delete it on orderly shutdown.
@@ -62,12 +74,16 @@ try{
  shared.push('task-worktree-path.js')
  for(const file of shared) copyFileSync(resolve(base,'..',file),join(runtime,file))
  for(const file of ['local-workspace-policy.js','local-file-tools.js','local-run-state.js']) copyFileSync(join(base,file),join(runtime,file))
+ // FlowKit runtime modules (plan Task 5): the flowkit plugin row and its static/dynamic imports.
+ for(const file of ['flowkit-definition.js','flowkit-activities.js','flowkit-activity-bridge.js','flowkit-client.mjs','flowkit-messages.mjs','flowkit-wire.mjs']) copyFileSync(join(base,file),join(runtime,file))
+ mkdirSync(join(runtime,'workflows'),{recursive:true})
+ copyFileSync(join(base,'workflows','deepkode-engineering.flow.json'),join(runtime,'workflows','deepkode-engineering.flow.json'))
  for(const row of rows.filter(row=>row.name.startsWith('./'))) {
    const file=row.name.slice(2)
    if(!shared.includes(file)) copyFileSync(join(base,file),join(runtime,file))
  }
  writeFileSync(filename,JSON.stringify(rows),{mode:0o600,flag:'wx'})
  ctx=await boot('deepkode',filename)
- for(const name of ['deepkodeBoard','deepkodeStorage','deepkodeTasks','deepkodeKb','sessionTitle','llm'])if(!ctx.get(name))throw Error(`Missing service: ${name}`)
+ for(const name of ['deepkodeBoard','deepkodeStorage','deepkodeTasks','deepkodeKb','deepkodeFlowkit','sessionTitle','llm'])if(!ctx.get(name))throw Error(`Missing service: ${name}`)
  process.once('SIGTERM',()=>void close());process.once('SIGINT',()=>void close());
 }catch(error){await close();throw error}

@@ -7,7 +7,10 @@
 //   GET  /api/projects/:pid            → {id,name,path,cards:{<cardId>:CardState}}
 //   GET  /api/projects/:pid/cards      → CardSummary[]
 //   POST /api/projects/:pid/cards      {title,...} → {card_id}
-//   GET  /api/cards/:cardId            → CardDetail (includes all executions)
+//   POST /api/projects/:pid/workflows   {title,description,confirm_local?} → 202 {card_id,run_id} (FlowKit, plan Task 5)
+//   GET  /api/workflows/:runId          → workflow detail (FlowKit linkage + snapshot)
+//   POST /api/workflows/:runId/cancel   → {ok}
+//   GET  /api/cards/:cardId            → CardDetail (includes all executions + optional workflow summary)
 //   GET  /api/tasks/:sid               → TaskState (execution/session state)
 //   GET  /api/chats/:sid               → TaskState (simple chat)
 //   GET  /api/projects/:pid/chats      → ChatSummary[]
@@ -54,12 +57,13 @@ function estCostFrom(usage, price) {
 }
 
 export const name = 'deepkode-api'
-export const inject = ['webServer', 'deepkodeBoard', 'deepkodeTasks', 'deepkodeStorage', 'sessionTitle', 'sessions', 'agents']
+export const inject = ['webServer', 'deepkodeBoard', 'deepkodeTasks', 'deepkodeStorage', 'deepkodeFlowkit', 'sessionTitle', 'sessions', 'agents']
 
 export function apply(ctx, { localMode = false, localRoots, localProtectedPaths } = {}) {
   const { webServer } = ctx
   const board = ctx.get('deepkodeBoard')
   const tasks = ctx.get('deepkodeTasks')
+  const flowkit = ctx.get('deepkodeFlowkit')
   const storage = ctx.get('deepkodeStorage')?.storage
   const localPolicy = localMode ? createLocalWorkspacePolicy({ roots: localRoots, protectedPaths: localProtectedPaths }) : null
   // ---------- filesystem confinement ----------
@@ -94,6 +98,21 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
       return json(res, 403, { error: e.message, code: e.code })
     }
     return json(res, 500, { error: e?.message ?? String(e) })
+  }
+  // Workflow typed errors (plan Task 5): executor/config problems fail closed with 503.
+  const workflowFailure = (res, e) => {
+    if (['FLOWKIT_UNAVAILABLE', 'FLOWKIT_ACTIVITIES_MISSING'].includes(e?.code)) {
+      return json(res, 503, { error: e.message, code: e.code })
+    }
+    if (e?.code === 'FLOWKIT_NOT_FOUND') return json(res, 404, { error: e.message, code: e.code })
+    if (e?.code === 'WORKFLOW_ALREADY_EXISTS') return json(res, 409, { error: e.message, code: e.code })
+    if (e?.code === 'FLOWKIT_INVALID_REQUEST') return json(res, 400, { error: e.message, code: e.code })
+    return localFailure(res, e)
+  }
+  /** Optional workflow summary for card responses (linkage row; null when no run is linked). */
+  const workflowSummary = (cardId) => {
+    const row = storage?.getWorkflowRunByCard?.(flowkit?.namespace?.() ?? 'deepkode', cardId)
+    return row ? { run_id: row.run_id, status: row.status, stage: row.stage } : null
   }
   // Project profiles (P0 §2.6 three-axis combination; persisted in SQLite)
   const ensureBuiltins = (pid) => {
@@ -231,6 +250,7 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
             milestone: c.milestone,
             execution_count: order.length,
             created_at: c.created_at,
+            workflow: workflowSummary(c.id),
             latest: exec ? {
               session_id: sid,
               status: exec.status,
@@ -474,6 +494,57 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
         }
         return json(res, 404, { error: 'not found' })
       }
+      // POST /api/projects/:pid/workflows —— start a FlowKit workflow card (202: work continues in the background)
+      const workflowsM = pathname.match(/^\/api\/projects\/([^/]+)\/workflows$/)
+      if (workflowsM && req.method === 'POST') {
+        const p = getProject(decodeURIComponent(workflowsM[1]))
+        if (!p) return json(res, 404, { error: 'project not found' })
+        if (!flowkit?.available?.()) return json(res, 503, { error: 'FlowKit executor is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
+        let body
+        try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid body' }) }
+        try {
+          const result = await flowkit.startWorkflow({
+            project: p,
+            cardId: typeof body.card_id === 'string' ? body.card_id : undefined,
+            title: body.title,
+            description: body.description,
+            confirmLocal: body.confirm_local === true,
+          })
+          console.log(`[deepkode-api] workflow started project=${p.id} card=${result.cardId} run=${result.runId}`)
+          return json(res, 202, { card_id: result.cardId, run_id: result.runId })
+        } catch (e) {
+          return workflowFailure(res, e)
+        }
+      }
+      return json(res, 404, { error: 'not found' })
+    },
+  })
+
+  // /api/workflows/* —— workflow run detail / cancel (FlowKit, plan Task 5)
+  webServer.register({
+    kind: 'prefix',
+    path: '/api/workflows',
+    handler: async (req, res) => {
+      const pathname = (req.url ?? '').split('?')[0]
+      const runM = pathname.match(/^\/api\/workflows\/([^/]+)$/)
+      const cancelM = pathname.match(/^\/api\/workflows\/([^/]+)\/cancel$/)
+      if (runM && req.method === 'GET') {
+        if (!flowkit?.available?.()) return json(res, 503, { error: 'FlowKit executor is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
+        try {
+          return json(res, 200, await flowkit.getWorkflow(decodeURIComponent(runM[1])))
+        } catch (e) {
+          return workflowFailure(res, e)
+        }
+      }
+      if (cancelM && req.method === 'POST') {
+        if (!flowkit?.available?.()) return json(res, 503, { error: 'FlowKit executor is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
+        try {
+          await flowkit.cancelWorkflow(decodeURIComponent(cancelM[1]))
+          return json(res, 200, { ok: true })
+        } catch (e) {
+          return workflowFailure(res, e)
+        }
+      }
       return json(res, 404, { error: 'not found' })
     },
   })
@@ -496,7 +567,7 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
         const found = findCard(decodeURIComponent(detail[1]))
         if (!found) return json(res, 404, { error: 'card not found' })
         const { project, card } = found
-        return json(res, 200, { ...card, project_id: project.id, execution_count: card.exec_order.length })
+        return json(res, 200, { ...card, project_id: project.id, execution_count: card.exec_order.length, workflow: workflowSummary(card.id) })
       }
       // POST /api/cards/:cardId/status —— mark status manually
       const status = pathname.match(/^\/api\/cards\/([^/]+)\/status$/)
@@ -1003,7 +1074,7 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
     },
   })
 
-  console.log('[deepkode-api] business API registered: /api/projects* /api/cards* /api/tasks* /api/chats* /api/fs* /api/files*')
+  console.log('[deepkode-api] business API registered: /api/projects* /api/cards* /api/tasks* /api/chats* /api/workflows* /api/fs* /api/files*')
 }
 
 // ---------- Workspace file tree (migrated from v1 listFileTree) ----------
