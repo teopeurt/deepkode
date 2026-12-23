@@ -181,6 +181,31 @@ class Storage {
         updated_at  INTEGER NOT NULL,
         PRIMARY KEY (project_id, id)
       );
+
+      -- FlowKit workflow linkage (plan Task 3): one FlowKit run per card/namespace; run_json/context_json stay unparsed here (the workflow service layer parses them)
+      CREATE TABLE IF NOT EXISTS workflow_runs (
+        run_id TEXT PRIMARY KEY,
+        namespace TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        run_json TEXT NOT NULL DEFAULT '{}',
+        context_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        UNIQUE(namespace, card_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_project ON workflow_runs(project_id);
+
+      -- Activity operation key → DSH session/result mapping (retry idempotency: same key reuses the same session on replay)
+      CREATE TABLE IF NOT EXISTS workflow_activity_state (
+        run_id TEXT NOT NULL,
+        operation_key TEXT NOT NULL,
+        state_json TEXT NOT NULL DEFAULT '{}',
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (run_id, operation_key)
+      );
     `);
     const cols = this.db.prepare(`SELECT name FROM pragma_table_info('metrics')`).all();
     const have = new Set(cols.map((c) => c.name));
@@ -565,6 +590,63 @@ class Storage {
     }
     return true;
   }
+  // ---------- Workflow runs (FlowKit linkage, plan Task 3) ----------
+  createWorkflowRun(run) {
+    const t = now();
+    this.db.prepare(
+      `INSERT INTO workflow_runs (run_id, namespace, card_id, project_id, status, stage, run_json, context_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(run.run_id, run.namespace, run.card_id, run.project_id, run.status, run.stage, run.run_json ?? "{}", run.context_json ?? "{}", t, t);
+    return this.getWorkflowRun(run.run_id);
+  }
+  /** Partial update (status/stage/run_json/context_json); returns the reloaded row. */
+  updateWorkflowRun(runId, patch = {}) {
+    const fields = [];
+    const values = [];
+    for (const key of ["status", "stage", "run_json", "context_json"]) {
+      if (patch[key] !== void 0) {
+        fields.push(`${key} = ?`);
+        values.push(patch[key]);
+      }
+    }
+    if (fields.length > 0) {
+      fields.push("updated_at = ?");
+      values.push(now(), runId);
+      this.db.prepare(`UPDATE workflow_runs SET ${fields.join(", ")} WHERE run_id = ?`).run(...values);
+    }
+    return this.getWorkflowRun(runId);
+  }
+  getWorkflowRun(runId) {
+    const row = this.db.prepare("SELECT * FROM workflow_runs WHERE run_id = ?").get(runId);
+    return row ? rowToWorkflowRun(row) : void 0;
+  }
+  getWorkflowRunByCard(namespace, cardId) {
+    const row = this.db.prepare("SELECT * FROM workflow_runs WHERE namespace = ? AND card_id = ?").get(namespace, cardId);
+    return row ? rowToWorkflowRun(row) : void 0;
+  }
+  listWorkflowRuns() {
+    return this.db.prepare("SELECT * FROM workflow_runs ORDER BY created_at DESC").all().map(rowToWorkflowRun);
+  }
+  deleteWorkflowRun(runId) {
+    const info = this.db.prepare("DELETE FROM workflow_runs WHERE run_id = ?").run(runId);
+    return info.changes > 0;
+  }
+  upsertWorkflowActivityState(entry) {
+    const t = now();
+    this.db.prepare(
+      `INSERT INTO workflow_activity_state (run_id, operation_key, state_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(run_id, operation_key) DO UPDATE SET
+           state_json=excluded.state_json, updated_at=excluded.updated_at`
+    ).run(entry.run_id, entry.operation_key, entry.state_json ?? "{}", t);
+    return this.getWorkflowActivityState(entry.run_id, entry.operation_key);
+  }
+  getWorkflowActivityState(runId, operationKey) {
+    return this.db.prepare("SELECT * FROM workflow_activity_state WHERE run_id = ? AND operation_key = ?").get(runId, operationKey);
+  }
+  listWorkflowActivityState(runId) {
+    return this.db.prepare("SELECT * FROM workflow_activity_state WHERE run_id = ? ORDER BY operation_key").all(runId);
+  }
   close() {
     this.db.close();
   }
@@ -734,6 +816,20 @@ function rowToPolicy(r) {
     scope: r.scope,
     outcome: r.outcome,
     count: r.count,
+    created_at: r.created_at,
+    updated_at: r.updated_at
+  };
+}
+function rowToWorkflowRun(r) {
+  return {
+    run_id: r.run_id,
+    namespace: r.namespace,
+    card_id: r.card_id,
+    project_id: r.project_id,
+    status: r.status,
+    stage: r.stage,
+    run_json: r.run_json ?? "{}",
+    context_json: r.context_json ?? "{}",
     created_at: r.created_at,
     updated_at: r.updated_at
   };

@@ -1,0 +1,45 @@
+{
+  "id": "deepkode-engineering",
+  "version": 1,
+  "roles": ["system"],
+  "initialStage": "triage",
+  "initialStatus": "pending",
+  "stages": {
+    "triage": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "triage"},
+        {"kind": "rule", "ref": "routeTriage"}
+      ],
+      "actions": {
+        "proceed": {"to": "assess", "kind": "system"},
+        "reject": {"to": "failed", "kind": "system"}
+      }
+    },
+    "assess": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "assess_code"},
+        {"kind": "rule", "ref": "routeAssess"}
+      ],
+      "actions": {
+        "proceed": {"to": "execute", "kind": "system"},
+        "revise": {"to": "assess", "kind": "system"},
+        "block": {"to": "failed", "kind": "system"}
+      }
+    },
+    "execute": {
+      "steady": true,
+      "sla": {"after": "6h", "escalate": {"action": "fail"}},
+      "entry": [
+        {"kind": "orchestrate", "ref": "engineering", "gate": "auto", "decide": "allTasksCompleted"}
+      ],
+      "actions": {
+        "complete": {"to": "done", "kind": "system"},
+        "fail": {"to": "failed", "kind": "system"}
+      }
+    },
+    "done": {"final": true},
+    "failed": {"final": true}
+  }
+}
