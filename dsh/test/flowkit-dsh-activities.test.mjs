@@ -42,7 +42,11 @@ function fakeAgent(sid, behaviors) {
       void (async () => {
         try {
           const reply = await behaviors(prompt, agent)
-          events.push({ type: 'assistant/message', message: { content: [{ type: 'text', text: reply.text ?? '' }] } })
+          if (reply.turnError) {
+            events.push({ type: 'turn/end', data: { turn: 1, reason: reply.turnError } })
+          } else {
+            events.push({ type: 'assistant/message', message: { content: [{ type: 'text', text: reply.text ?? '' }] } })
+          }
           state.status = 'idle'
         } catch (error) {
           state.lastError = error
@@ -107,12 +111,18 @@ function makeHarness({ localMode = false, behaviors, maxAssessRounds = 3 } = {})
       agent.tools = {
         registered: [],
         denied: [],
-        getAll() { return [...this.registered] },
+        inherited: [{ name: 'bash' }],
+        getAll() { return [...this.inherited, ...this.registered].filter((t) => !this.denied.includes(t.name)) },
         restrict({ deny }) { this.denied.push(...deny) },
         register(tool) { this.registered.push(tool) },
       }
+      agent.systemPrompt = {
+        sections: [],
+        getSectionOrder() { return 0 },
+        section(s) { this.sections.push(s); return () => {} },
+      }
       created.push(agent)
-      await setup({ tools: agent.tools }, agent)
+      await setup({ tools: agent.tools, systemPrompt: agent.systemPrompt }, agent)
       return { agent }
     },
     get() { return null },
@@ -211,6 +221,39 @@ test('triage invalid JSON maps to a non-retryable error; provider failure stays 
   } finally {
     invalid.cleanup()
     provider.cleanup()
+  }
+})
+
+test('JSON-only workflow steps restrict every tool and add a text-only system instruction', async () => {
+  const h = makeHarness()
+  try {
+    const result = await h.activities['kernel.system_step']({ context: h.context(), input: { ref: 'triage' } })
+    assert.equal(result.ok, true)
+    const agent = h.created[0]
+    assert.ok(agent.tools.denied.includes('bash'), 'inherited tools are denied')
+    assert.equal(agent.tools.getAll().length, 0, 'no tools remain visible to a JSON-only step')
+    assert.ok(agent.systemPrompt.sections.some((s) => s.name === 'workflow:text-only'))
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a turn/end provider error with no assistant text surfaces the real cause', async () => {
+  const h = makeHarness({ behaviors: async () => ({
+    text: '',
+    turnError: {
+      kind: 'error',
+      error: { message: 'no API key for provider route "deepseek-official"', code: 'MISSING_CREDENTIAL' },
+    },
+  }) })
+  try {
+    const result = await h.activities['kernel.system_step']({ context: h.context(), input: { ref: 'triage' } })
+    assert.equal(result.ok, false)
+    assert.equal(result.retryable, false)
+    assert.match(result.error, /no API key for provider route/)
+    assert.match(result.error, /deepseek-official/)
+  } finally {
+    h.cleanup()
   }
 })
 

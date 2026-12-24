@@ -12,10 +12,9 @@ import { DirModal } from './components/modals/DirModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { HomeView } from './views/HomeView';
 import { ProjectHomeView } from './views/ProjectHomeView';
-import { KanbanView } from './views/KanbanView';
 import { SessionView } from './views/SessionView';
 import { SessionsView } from './views/SessionsView';
-import { GraphView } from './views/GraphView';
+import { WorkflowView } from './views/WorkflowView';
 import { KnowledgeBaseView } from './views/KnowledgeBaseView';
 import { FilesView } from './views/FilesView';
 import { TaskDetailDrawer } from './views/TaskDetailDrawer';
@@ -31,10 +30,11 @@ import { SessionDetailView } from './views/SessionDetailView';
 
 const VIEW_ITEMS: { id: ViewId; label: string; icon: IconName }[] = [
   { id: 'projhome', label: 'Home', icon: 'home' },
-  { id: 'kanban', label: 'Board', icon: 'board' },
+  // The Workflow canvas (React Flow) is the primary project view: the Board tab
+  // is removed from navigation and the old cards-dependency Graph tab is replaced.
+  { id: 'workflow', label: 'Workflow', icon: 'graph' },
   { id: 'chat', label: 'Chat', icon: 'chat' },
   { id: 'sessions', label: 'History', icon: 'chat' },
-  { id: 'graph', label: 'Graph', icon: 'graph' },
   { id: 'kb', label: 'Knowledge', icon: 'kb' },
   { id: 'files', label: 'Files', icon: 'folder' },
   { id: 'metrics', label: 'Metrics', icon: 'graph' },
@@ -43,6 +43,9 @@ const VIEW_ITEMS: { id: ViewId; label: string; icon: IconName }[] = [
   // { id: 'experiment', label: 'Experiment', icon: 'graph' },
   { id: 'approvals', label: 'Approvals', icon: 'lock' },
 ];
+
+/** Legacy hash views keep working by mapping onto the Workflow view. */
+const LEGACY_VIEW: Record<string, ViewId> = { graph: 'workflow', kanban: 'workflow' };
 
 /** Parse the hash (#pid=&view=&open=&tab= + theme, compatible with the prototype) */
 function parseHash() {
@@ -56,7 +59,8 @@ function parseHash() {
   if (params.theme) useThemeStore.getState().setTheme(params.theme);
   const hashPid = params.pid;
   if (hashPid) {
-    const view = params.view && VIEW_ITEMS.some((v) => v.id === params.view) ? (params.view as ViewId) : 'projhome';
+    const requested = params.view ? (LEGACY_VIEW[params.view] ?? params.view) : undefined;
+    const view = requested && VIEW_ITEMS.some((v) => v.id === requested) ? (requested as ViewId) : 'workflow';
     const tab = (['comments', 'brief', 'artifact', 'session', 'trajectory', 'log'].includes(params.tab || '')
       ? (params.tab === 'session' ? 'trajectory' : params.tab) : 'comments') as DrawerTab;
     useUi.getState().setRoute({ pid: hashPid, view, openId: params.open || null, tab, sessionId: params.t || null });
@@ -199,10 +203,9 @@ export default function App() {
               {pid && sessionId ? <SessionDetailView pid={pid} sid={sessionId} /> : null}
               {!sessionId && home ? <HomeView /> : null}
               {!sessionId && pid && view === 'projhome' ? <ProjectHomeView pid={pid} /> : null}
-              {!sessionId && pid && view === 'kanban' ? <KanbanView key={pid} pid={pid} /> : null}
               {!sessionId && pid && view === 'chat' ? <SessionView pid={pid} /> : null}
               {!sessionId && pid && view === 'sessions' ? <SessionsView pid={pid} /> : null}
-              {!sessionId && pid && view === 'graph' ? <GraphView pid={pid} /> : null}
+              {!sessionId && pid && (view === 'workflow' || view === 'graph' || view === 'kanban') ? <WorkflowView pid={pid} /> : null}
               {!sessionId && pid && view === 'kb' ? <KnowledgeBaseView pid={pid} /> : null}
               {pid && view === 'files' ? <FilesView pid={pid} /> : null}
               {pid && view === 'metrics' ? <MetricsView pid={pid} /> : null}

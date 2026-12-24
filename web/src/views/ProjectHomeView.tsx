@@ -41,7 +41,7 @@ export function ProjectHomeView({ pid }: { pid: string }) {
   const name = project?.name ?? pending?.name ?? pid;
   const path = project?.path ?? pending?.path ?? '';
 
-  const goView = (view: 'kanban' | 'chat' | 'graph' | 'kb' | 'files') => {
+  const goView = (view: 'workflow' | 'chat' | 'kb' | 'files') => {
     useUi.getState().setRoute({ view, openId: null, tab: 'comments' });
     writeHash(pid, view, null, 'comments');
   };

@@ -10,6 +10,9 @@
 //   getWorkflow(runId) -> detail              (throws FLOWKIT_NOT_FOUND)
 //   cancelWorkflow(runId) -> detail
 //   resumeActiveWorkflows() -> count          (restart drivers for nonterminal rows)
+//   getDefinition() -> {id, definition, layout, is_default, updated_at, available}
+//   saveDefinition({definition, layout}) -> envelope   (validated + persisted; WORKFLOW_DEFINITION_INVALID)
+//   resetDefinition() -> envelope             (deletes the stored row → pinned default)
 //   stop()                                    (drivers first, then bridge + client)
 //
 // Configuration (env, see spec §6; composition config only carries serializable
@@ -30,7 +33,12 @@ import { randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { createFlowKitClient } from './flowkit-client.mjs'
 import { createFlowkitActivityBridge } from './flowkit-activity-bridge.js'
-import { FLOWKIT_DEFINITION_JSON } from './flowkit-definition.js'
+import {
+  FLOWKIT_DEFINITION,
+  FLOWKIT_DEFINITION_JSON,
+  sanitizeWorkflowLayout,
+  validateWorkflowDefinition,
+} from './flowkit-definition.js'
 
 export const name = 'deepkode-flowkit'
 export const inject = ['deepkodeBoard', 'deepkodeStorage', 'deepkodeTasks']
@@ -175,6 +183,106 @@ export function createFlowkitService({
     if (!cfg.socket) throw flowkitError('FlowKit executor is unavailable (DEEPKODE_FLOWKIT_SOCKET is not set)', 'FLOWKIT_UNAVAILABLE')
     if (!cfg.activityToken) throw flowkitError('FlowKit integration is enabled but DEEPKODE_FLOWKIT_ACTIVITY_TOKEN is missing', 'FLOWKIT_UNAVAILABLE')
     if (!client) throw flowkitError('FlowKit client is unavailable', 'FLOWKIT_UNAVAILABLE')
+  }
+
+  // ---------- Editable workflow definition template ----------
+  // The template is single-slot: the active definition lives under the pinned
+  // default's id. getDefinition/saveDefinition/resetDefinition never require
+  // the executor (edits apply to future runs only), and storages without
+  // workflow-definition methods (older test fakes) fall back to the pinned
+  // default read-only.
+
+  /** The stored template row (null = pinned default is active). */
+  function storedDefinitionRow() {
+    try {
+      if (typeof storage.getWorkflowDefinition !== 'function') return null
+      return storage.getWorkflowDefinition(FLOWKIT_DEFINITION.id) ?? null
+    } catch (error) {
+      console.warn(`[deepkode-flowkit] workflow-definition read failed: ${error?.message ?? error}`)
+      return null
+    }
+  }
+
+  /** Envelope for the definition state; available reflects executor readiness only. */
+  const definitionEnvelope = (definition, layout, isDefault, updatedAt) => ({
+    id: FLOWKIT_DEFINITION.id,
+    definition,
+    layout,
+    is_default: isDefault,
+    updated_at: updatedAt,
+    available: available(),
+  })
+
+  const defaultEnvelope = () =>
+    definitionEnvelope(FLOWKIT_DEFINITION, {}, true, null)
+
+  function getDefinition() {
+    const row = storedDefinitionRow()
+    if (!row) return defaultEnvelope()
+    let definition
+    try { definition = JSON.parse(row.definition_json) } catch { definition = null }
+    if (!isStoredDefinitionUsable(definition)) return defaultEnvelope()
+    let layout
+    try { layout = JSON.parse(row.layout_json ?? '{}') } catch { layout = {} }
+    if (layout === null || typeof layout !== 'object' || Array.isArray(layout)) layout = {}
+    return definitionEnvelope(definition, layout, false, row.updated_at ?? null)
+  }
+
+  function saveDefinition({ definition, layout } = {}) {
+    try {
+      validateWorkflowDefinition(definition)
+    } catch (error) {
+      throw flowkitError(error?.message ?? 'definition failed validation', 'WORKFLOW_DEFINITION_INVALID')
+    }
+    if (definition.id !== FLOWKIT_DEFINITION.id) {
+      throw flowkitError(
+        `the editable template must keep id '${FLOWKIT_DEFINITION.id}' (got '${definition.id}')`,
+        'WORKFLOW_DEFINITION_INVALID',
+      )
+    }
+    const cleanLayout = sanitizeWorkflowLayout(layout)
+    if (typeof storage.upsertWorkflowDefinition !== 'function') {
+      throw flowkitError('workflow definition storage is unavailable (storage has no workflow-definition methods)', 'FLOWKIT_UNAVAILABLE')
+    }
+    const row = storage.upsertWorkflowDefinition({
+      id: FLOWKIT_DEFINITION.id,
+      definition_json: JSON.stringify(definition),
+      layout_json: JSON.stringify(cleanLayout),
+    })
+    return definitionEnvelope(definition, cleanLayout, false, row?.updated_at ?? null)
+  }
+
+  function resetDefinition() {
+    try {
+      if (typeof storage.deleteWorkflowDefinition === 'function') {
+        storage.deleteWorkflowDefinition(FLOWKIT_DEFINITION.id)
+      }
+    } catch (error) {
+      console.warn(`[deepkode-flowkit] workflow-definition reset failed: ${error?.message ?? error}`)
+    }
+    return defaultEnvelope()
+  }
+
+  /** A stored row is usable only when it parses and keeps the template id. */
+  function isStoredDefinitionUsable(definition) {
+    return (
+      definition !== null
+      && typeof definition === 'object'
+      && !Array.isArray(definition)
+      && definition.id === FLOWKIT_DEFINITION.id
+    )
+  }
+
+  /** The definition JSON the next started workflow is pinned to (active stored template, else Spec §4 default). */
+  function activeDefinitionJson() {
+    const row = storedDefinitionRow()
+    if (row && typeof row.definition_json === 'string' && row.definition_json.length > 0) {
+      try {
+        const parsed = JSON.parse(row.definition_json)
+        if (isStoredDefinitionUsable(parsed)) return row.definition_json
+      } catch { /* corrupt row → pinned default */ }
+    }
+    return FLOWKIT_DEFINITION_JSON
   }
 
   /** Resolve activity handlers: injected map → injected factory → dynamic import (production). */
@@ -356,7 +464,9 @@ export function createFlowkitService({
     launchDriver(runId, () => client.startKernel({
       namespace: cfg.namespace,
       runId,
-      definitionJson: FLOWKIT_DEFINITION_JSON,
+      // Edits apply to future runs only: each run pins the active definition
+      // JSON at start time (active stored template, else the Spec §4 default).
+      definitionJson: activeDefinitionJson(),
       inputJson: JSON.stringify(subject),
     }).then((started) => persistSnapshot(runId, started?.run)))
     return { runId, cardId: card.id }
@@ -504,6 +614,9 @@ export function createFlowkitService({
     getWorkflow,
     cancelWorkflow,
     resumeActiveWorkflows,
+    getDefinition,
+    saveDefinition,
+    resetDefinition,
     stop,
     driverSettled,
   }

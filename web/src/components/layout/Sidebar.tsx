@@ -84,8 +84,9 @@ export function Sidebar() {
               style={{ ['--i' as string]: k }}
               onMouseEnter={() => glideTo(itemRefs.current[k])}
               onClick={() => {
-                useUi.getState().setRoute({ pid: p.id, view: 'projhome', openId: null, tab: 'comments', sessionId: null });
-                writeHash(p.id, 'projhome', null, 'comments');
+                // Selecting a project opens the primary Workflow view.
+                useUi.getState().setRoute({ pid: p.id, view: 'workflow', openId: null, tab: 'comments', sessionId: null });
+                writeHash(p.id, 'workflow', null, 'comments');
               }}
             >
               <span className="sdot" style={dotColor ? { background: dotColor } : undefined} />

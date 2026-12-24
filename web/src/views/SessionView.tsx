@@ -117,7 +117,7 @@ export function SessionView({ pid }: { pid: string }) {
     if (cardId) {
       toast('Promoted to task: context goes into the brief, the engine runs it automatically');
       setPromoteOpen(false);
-      writeHash(pid, 'kanban', cardId, 'comments');
+      writeHash(pid, 'workflow', cardId, 'comments');
       setSid(null);
       setActiveTab('__new__');
       setInput('');

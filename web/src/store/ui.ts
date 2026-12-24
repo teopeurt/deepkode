@@ -1,8 +1,10 @@
 // Responsibility: UI routing/navigation store —— three-pane navigation state + modal toggles + toasts.
-// The hash-routing contract matches the prototype: #pid=&view=&open=&tab= (view: home|projhome|kanban|chat|graph|kb|files).
+// The hash-routing contract matches the prototype: #pid=&view=&open=&tab= (view: home|projhome|workflow|chat|kb|files; legacy graph/kanban map to workflow).
 import { create } from 'zustand';
 
-export type ViewId = 'home' | 'projhome' | 'kanban' | 'chat' | 'sessions' | 'graph' | 'kb' | 'files' | 'metrics' | 'experiment' | 'approvals';
+// 'kanban'/'graph' are legacy members kept only so the retired KanbanView/GraphView
+// files still typecheck; navigation maps them to 'workflow' (App.parseHash).
+export type ViewId = 'home' | 'projhome' | 'workflow' | 'kanban' | 'chat' | 'sessions' | 'graph' | 'kb' | 'files' | 'metrics' | 'experiment' | 'approvals';
 export type DrawerTab = 'comments' | 'brief' | 'artifact' | 'trajectory' | 'log';
 
 interface ToastItem {

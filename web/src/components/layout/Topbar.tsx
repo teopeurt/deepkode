@@ -7,8 +7,8 @@ import { Button } from '../Button';
 import { logout } from '../../api/auth';
 
 const VIEW_LABEL: Record<string, string> = {
-  projhome: 'Home', kanban: 'Board', chat: 'Chat',
-  sessions: 'History', graph: 'Graph', kb: 'Knowledge', files: 'Files', metrics: 'Metrics',
+  projhome: 'Home', workflow: 'Workflow', chat: 'Chat',
+  sessions: 'History', kb: 'Knowledge', files: 'Files', metrics: 'Metrics',
 };
 
 export function Topbar() {

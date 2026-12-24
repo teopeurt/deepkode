@@ -206,6 +206,15 @@ class Storage {
         updated_at INTEGER NOT NULL,
         PRIMARY KEY (run_id, operation_key)
       );
+
+      -- Active workflow definition template (editable via /api/workflow-definition).
+      -- One row per template id; runs are pinned to the definition JSON they started with.
+      CREATE TABLE IF NOT EXISTS workflow_definitions (
+        id TEXT PRIMARY KEY,
+        definition_json TEXT NOT NULL,
+        layout_json TEXT NOT NULL DEFAULT '{}',
+        updated_at INTEGER NOT NULL
+      );
     `);
     const cols = this.db.prepare(`SELECT name FROM pragma_table_info('metrics')`).all();
     const have = new Set(cols.map((c) => c.name));
@@ -646,6 +655,24 @@ class Storage {
   }
   listWorkflowActivityState(runId) {
     return this.db.prepare("SELECT * FROM workflow_activity_state WHERE run_id = ? ORDER BY operation_key").all(runId);
+  }
+  // ---------- Workflow definition template (editable via /api/workflow-definition) ----------
+  upsertWorkflowDefinition(entry) {
+    const t = now();
+    this.db.prepare(
+      `INSERT INTO workflow_definitions (id, definition_json, layout_json, updated_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           definition_json=excluded.definition_json, layout_json=excluded.layout_json, updated_at=excluded.updated_at`
+    ).run(entry.id, entry.definition_json, entry.layout_json ?? "{}", t);
+    return this.getWorkflowDefinition(entry.id);
+  }
+  getWorkflowDefinition(id) {
+    return this.db.prepare("SELECT * FROM workflow_definitions WHERE id = ?").get(id);
+  }
+  deleteWorkflowDefinition(id) {
+    const info = this.db.prepare("DELETE FROM workflow_definitions WHERE id = ?").run(id);
+    return info.changes > 0;
   }
   close() {
     this.db.close();

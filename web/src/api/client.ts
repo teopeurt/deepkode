@@ -40,6 +40,8 @@ export interface CardSummary {
   milestone?: string | null;
   execution_count: number;
   created_at?: number;
+  /** Linked FlowKit run summary (present when a workflow run is linked to the card). */
+  workflow?: WorkflowSummary | null;
   latest?: {
     session_id: string;
     status: string;
@@ -103,7 +105,7 @@ export async function createCard(pid: string, input: CreateCardInput): Promise<{
 // The wire contract lives in workflow-client.mjs (dependency-free JS, exercised by
 // node --test with a stubbed fetch); these typed wrappers are the surface the UI imports.
 // @ts-expect-error workflow-client.mjs ships no type declarations (allowJs is off by design)
-import { startWorkflowRequest, getWorkflowRequest, cancelWorkflowRequest } from './workflow-client.mjs';
+import { startWorkflowRequest, getWorkflowRequest, cancelWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
 
 /** One branch/plan task row from a FlowKit run snapshot (tolerant: FlowKit owns the shape). */
 export interface WorkflowTask {
@@ -118,7 +120,7 @@ export interface WorkflowTask {
 /** Workflow summary attached to a card (GET /api/cards/:id carries it when a run is linked). */
 export interface WorkflowSummary {
   run_id: string;
-  card_id: string;
+  card_id?: string;
   status: string;
   stage: string;
   tasks?: WorkflowTask[];
@@ -152,6 +154,61 @@ export function getWorkflow(runId: string): Promise<WorkflowRunDetail> {
 export async function cancelWorkflow(runId: string): Promise<boolean> {
   const r = (await cancelWorkflowRequest(runId)) as { ok?: boolean };
   return r.ok === true;
+}
+
+// ---------- Workflow definition template (editable; edits apply to NEW runs only) ----------
+
+/** Definition stage/entry/action shape (Spec §4; tolerant — the engine validates). */
+export interface WorkflowDefinitionStage {
+  steady?: boolean;
+  final?: boolean;
+  entry?: { kind: string; ref: string; gate?: string; decide?: string; [k: string]: unknown }[];
+  actions?: Record<string, { to: string; kind?: string; [k: string]: unknown }>;
+  sla?: { after?: string; escalate?: { action: string } };
+  [k: string]: unknown;
+}
+
+export interface WorkflowDefinitionShape {
+  id: string;
+  version: number;
+  roles?: string[];
+  initialStage: string;
+  initialStatus?: string;
+  stages: Record<string, WorkflowDefinitionStage>;
+  [k: string]: unknown;
+}
+
+/** Saved canvas position for one graph node. */
+export interface WorkflowNodePos { x: number; y: number }
+
+/** GET/PUT/DELETE /api/workflow-definition envelope. */
+export interface WorkflowDefinitionEnvelope {
+  id: string;
+  definition: WorkflowDefinitionShape;
+  layout: Record<string, WorkflowNodePos>;
+  is_default: boolean;
+  updated_at: number | null;
+  available: boolean;
+}
+
+export interface SaveWorkflowDefinitionInput {
+  definition: WorkflowDefinitionShape;
+  layout?: Record<string, WorkflowNodePos>;
+}
+
+/** GET /api/workflow-definition —— the active template envelope (served even when the executor is disabled). */
+export function getWorkflowDefinition(): Promise<WorkflowDefinitionEnvelope> {
+  return getWorkflowDefinitionRequest() as Promise<WorkflowDefinitionEnvelope>;
+}
+
+/** PUT /api/workflow-definition —— save the validated definition (+ layout) → envelope; 400 on invalid. */
+export function saveWorkflowDefinition(input: SaveWorkflowDefinitionInput): Promise<WorkflowDefinitionEnvelope> {
+  return saveWorkflowDefinitionRequest(input) as Promise<WorkflowDefinitionEnvelope>;
+}
+
+/** DELETE /api/workflow-definition —— reset to the pinned Spec §4 default → envelope. */
+export function resetWorkflowDefinition(): Promise<WorkflowDefinitionEnvelope> {
+  return resetWorkflowDefinitionRequest() as Promise<WorkflowDefinitionEnvelope>;
 }
 
 /** POST /api/cards/:cardId/status —— mark status manually (state machine design: drag / manually mark done / failed / to-do) */

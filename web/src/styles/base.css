@@ -189,7 +189,8 @@ svg.ic.sm { width: 13px; height: 13px; }
 
 /* ---------- View switcher (segmented) ---------- */
 .toolbar { display: flex; align-items: center; justify-content: center; padding: 10px 20px 12px; position: relative; }
-.toolbar .hint { position: absolute; right: 20px; font-size: 11.5px; color: var(--text3); }
+.toolbar { flex-wrap: wrap; row-gap: 6px; }
+.toolbar .hint { position: static; flex-basis: 100%; text-align: center; order: 3; font-size: 11.5px; color: var(--text3); }
 /* View switcher: sliding pill tabs (absolutely positioned active indicator + elastic slide, pure CSS) */
 .viewswitch {
   position: relative; display: inline-flex; align-items: center;
@@ -2228,3 +2229,126 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
 .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; background-color: var(--canvas); }
 .login-card { width: 320px; padding: var(--sp-5, 24px); border: 1px solid var(--text3); border-radius: var(--r-md, 8px); background: var(--bg-gray); }
 .login-card h3 { margin: 0 0 16px; color: var(--ink); }
+
+/* ---------- Workflow view (React Flow canvas, views/WorkflowView.tsx) ---------- */
+/* Skinning discipline: CSS variables only; React Flow is themed by overriding its
+   --xy-* variables on .wf-flow (the RF stylesheet is imported by the view). */
+#workflowview { flex: 1; overflow: hidden; position: relative; display: flex; min-height: 0; animation: viewIn .22s ease; }
+.wf-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.wf-header {
+  display: flex; align-items: center; gap: var(--sp-4);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--line); background: var(--surface);
+  flex-wrap: wrap; flex-shrink: 0;
+}
+.wf-heading { display: flex; align-items: baseline; gap: var(--sp-2); white-space: nowrap; }
+.wf-heading b { font-size: var(--fs-lg); }
+.wf-meta { font-size: var(--fs-sm); color: var(--text3); font-family: var(--mono); }
+.wf-banner {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--bg-gray); font-size: var(--fs-sm);
+  min-width: 0; overflow: hidden;
+}
+.wf-banner b { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-banner-status { font-family: var(--mono); color: var(--text2); flex-shrink: 0; }
+.wf-banner-stage { color: var(--text3); font-family: var(--mono); flex-shrink: 0; }
+.wf-banner.idle { color: var(--text3); }
+.wf-banner.ok { background: var(--bg-green); border-color: var(--green); }
+.wf-banner.ok .wf-banner-status { color: var(--green); }
+.wf-banner.bad { background: var(--bg-red); border-color: var(--red); }
+.wf-banner.bad .wf-banner-status { color: var(--red); }
+.wf-banner-reason {
+  color: var(--red); font-size: var(--fs-sm);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border-left: 1px solid var(--red); padding-left: var(--sp-2);
+}
+
+.wf-banner { flex: 1; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
+.wf-banner-reason { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-actions { display: flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
+.wf-saved { font-size: var(--fs-sm); color: var(--green); font-family: var(--mono); min-width: 0; }
+.wf-saved.error { color: var(--red); }
+.wf-canvas { flex: 1; min-height: 0; position: relative; }
+.wf-flow { width: 100%; height: 100%; }
+
+/* React Flow theme overrides (CSS variables mapped onto the token system) */
+.wf-flow {
+  --xy-background-color: var(--canvas);
+  --xy-background-pattern-dots-color: var(--line);
+  --xy-edge-stroke: var(--line2);
+  --xy-edge-stroke-width: 1.5;
+  --xy-edge-stroke-selected: var(--blue);
+  --xy-connectionline-stroke: var(--line2);
+  --xy-attribution-background-color: transparent;
+  --xy-minimap-background-color: var(--surface);
+  --xy-minimap-mask-background-color: color-mix(in srgb, var(--canvas) 55%, transparent);
+  --xy-minimap-node-background-color: var(--line2);
+  --xy-controls-button-background-color: var(--surface);
+  --xy-controls-button-background-color-hover: var(--bg-gray);
+  --xy-controls-button-color: var(--text2);
+  --xy-controls-button-color-hover: var(--text);
+  --xy-controls-button-border-color: var(--line);
+  --xy-controls-box-shadow: var(--shadow-hover);
+  --xy-handle-background-color: var(--surface);
+  --xy-handle-border-color: var(--line2);
+  --xy-edge-label-background-color: var(--surface);
+  --xy-edge-label-color: var(--text2);
+}
+.wf-flow .react-flow__controls { border-radius: var(--r-md); overflow: hidden; border: 1px solid var(--line); }
+.wf-flow .react-flow__minimap { border-radius: var(--r-md); overflow: hidden; }
+.wf-flow .react-flow__handle { border-radius: 50%; width: 9px; height: 9px; }
+
+/* Custom nodes */
+.wf-node {
+  width: 168px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line2);
+  border-radius: var(--r-md);
+  padding: var(--sp-2) var(--sp-3);
+  width: 168px;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  box-shadow: none;
+}
+.wf-node .wf-kicker { font-size: var(--fs-xs); color: var(--text3); letter-spacing: .07em; text-transform: uppercase; }
+.wf-node .wf-title { font-size: var(--fs-md); font-weight: 600; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; }
+.wf-node .wf-entry { font-family: var(--mono); font-size: 10px; color: var(--text3); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wf-node .wf-sla { font-family: var(--mono); font-size: var(--fs-xs); color: var(--yellow); margin-top: 2px; }
+.wf-node.wf-phase { width: 150px; border-left-color: var(--blue); }
+.wf-node.wf-terminal.success { border-left-color: var(--green); background: var(--bg-green); }
+.wf-node.wf-terminal.failure { border-left-color: var(--red); background: var(--bg-red); }
+.wf-node.active { border-color: var(--blue); box-shadow: var(--shadow-hover); }
+.wf-node.wf-terminal.active.success { border-color: var(--green); }
+.wf-node.wf-terminal.active.failure { border-color: var(--red); }
+
+/* Definition editor side panel */
+.wf-editor {
+  width: 400px; flex-shrink: 0;
+  display: flex; flex-direction: column; gap: var(--sp-2);
+  border-left: 1px solid var(--line);
+  background: var(--surface2);
+  padding: var(--sp-4);
+  overflow: auto;
+}
+.wf-editor-head { display: flex; align-items: center; justify-content: space-between; }
+.wf-editor .wf-hint { font-size: var(--fs-sm); color: var(--text3); }
+.wf-editor textarea {
+  flex: 1; min-height: 280px;
+  font-family: var(--mono); font-size: var(--fs-sm);
+  line-height: 1.5; white-space: pre;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  padding: var(--sp-2);
+  resize: vertical;
+}
+.wf-editor textarea:focus { outline: 2px solid var(--blue); outline-offset: 1px; }
+.wf-editor-error {
+  font-size: var(--fs-sm); color: var(--red);
+  background: var(--bg-red); border: 1px solid var(--red);
+  border-radius: var(--r-sm); padding: var(--sp-1) var(--sp-2);
+  word-break: break-all;
+}
+.wf-editor-actions { display: flex; align-items: center; gap: var(--sp-2); }

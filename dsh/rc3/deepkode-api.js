@@ -21,6 +21,11 @@ import { homedir } from 'node:os'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { parseSelection } from './model-routes.js'
 import { createLocalWorkspacePolicy, workspacesOverlap } from './local-workspace-policy.js'
+import {
+  FLOWKIT_DEFINITION,
+  sanitizeWorkflowLayout,
+  validateWorkflowDefinition,
+} from './flowkit-definition.js'
 
 // ---------- Execution-economics pricing (D3-7: server-ts/pricing.ts ported as-is + weekday fix) ----------
 // DeepSeek V4 peak/off-peak pricing: peak = Beijing time Mon–Fri 9:00–12:00 ∪ 14:00–18:00,
@@ -549,6 +554,107 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
     },
   })
 
+  // /api/workflow-definition —— editable workflow definition template
+  // (auth-gated like every /api route; distinct path so /api/workflows/:runId
+  // prefix routing is untouched). GET serves the envelope even while the
+  // executor is disabled (available: false); PUT validates + persists
+  // {definition, layout?}; DELETE resets to the pinned Spec §4 default.
+  webServer.register({
+    kind: 'prefix',
+    path: '/api/workflow-definition',
+    handler: async (req, res) => {
+      const pathname = (req.url ?? '').split('?')[0]
+      if (pathname !== '/api/workflow-definition') return json(res, 404, { error: 'not found' })
+      const definitionId = FLOWKIT_DEFINITION.id
+      const envelopeFromRow = (row) => {
+        if (row) {
+          let definition
+          try { definition = JSON.parse(row.definition_json) } catch { definition = null }
+          let layout
+          try { layout = JSON.parse(row.layout_json ?? '{}') } catch { layout = {} }
+          if (definition && typeof definition === 'object' && !Array.isArray(definition)
+            && definition.id === definitionId) {
+            if (layout === null || typeof layout !== 'object' || Array.isArray(layout)) layout = {}
+            return {
+              id: definitionId, definition, layout, is_default: false,
+              updated_at: row.updated_at ?? null, available: Boolean(flowkit?.available?.()),
+            }
+          }
+        }
+        return {
+          id: definitionId, definition: FLOWKIT_DEFINITION, layout: {}, is_default: true,
+          updated_at: null, available: Boolean(flowkit?.available?.()),
+        }
+      }
+      const definitionError = (res, e) => {
+        if (e?.code === 'WORKFLOW_DEFINITION_INVALID') {
+          return json(res, 400, { error: e.message, code: e.code })
+        }
+        return json(res, 500, { error: e?.message ?? String(e) })
+      }
+      if (req.method === 'GET') {
+        if (typeof flowkit?.getDefinition === 'function') {
+          try {
+            return json(res, 200, flowkit.getDefinition())
+          } catch (e) {
+            return definitionError(res, e)
+          }
+        }
+        let row = null
+        try { row = storage?.getWorkflowDefinition?.(definitionId) ?? null } catch { row = null }
+        return json(res, 200, envelopeFromRow(row))
+      }
+      if (req.method === 'PUT') {
+        let body
+        try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid body' }) }
+        try {
+          validateWorkflowDefinition(body?.definition)
+          if (body.definition.id !== definitionId) {
+            throw Object.assign(
+              new Error(`the editable template must keep id '${definitionId}' (got '${body.definition.id}')`),
+              { code: 'WORKFLOW_DEFINITION_INVALID' },
+            )
+          }
+        } catch (e) {
+          return definitionError(res, e)
+        }
+        const layout = sanitizeWorkflowLayout(body?.layout)
+        if (typeof flowkit?.saveDefinition === 'function') {
+          try {
+            return json(res, 200, flowkit.saveDefinition({ definition: body.definition, layout }))
+          } catch (e) {
+            return definitionError(res, e)
+          }
+        }
+        if (typeof storage?.upsertWorkflowDefinition !== 'function') {
+          return json(res, 503, { error: 'workflow definition storage is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
+        }
+        try {
+          const row = storage.upsertWorkflowDefinition({
+            id: definitionId,
+            definition_json: JSON.stringify(body.definition),
+            layout_json: JSON.stringify(layout),
+          })
+          return json(res, 200, envelopeFromRow(row))
+        } catch (e) {
+          return json(res, 500, { error: e?.message ?? String(e) })
+        }
+      }
+      if (req.method === 'DELETE') {
+        if (typeof flowkit?.resetDefinition === 'function') {
+          try {
+            return json(res, 200, flowkit.resetDefinition())
+          } catch (e) {
+            return definitionError(res, e)
+          }
+        }
+        try { storage?.deleteWorkflowDefinition?.(definitionId) } catch { /* already gone */ }
+        return json(res, 200, envelopeFromRow(null))
+      }
+      return json(res, 405, { error: 'method not allowed' })
+    },
+  })
+
   // /api/cards/* —— card operations (detail / status marking / new execution generation / calibration)
   webServer.register({
     kind: 'prefix',
@@ -1074,7 +1180,7 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
     },
   })
 
-  console.log('[deepkode-api] business API registered: /api/projects* /api/cards* /api/tasks* /api/chats* /api/workflows* /api/fs* /api/files*')
+  console.log('[deepkode-api] business API registered: /api/projects* /api/cards* /api/tasks* /api/chats* /api/workflows* /api/workflow-definition /api/fs* /api/files*')
 }
 
 // ---------- Workspace file tree (migrated from v1 listFileTree) ----------

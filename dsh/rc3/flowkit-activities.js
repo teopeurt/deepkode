@@ -252,6 +252,9 @@ export function createFlowkitActivities({
       modelSelection: subject.modelSelection,
       maxTurns,
       timeoutMs,
+      // Only branch_task edits the workspace; every classification/planning/
+      // synthesis step is JSON-only and runs with tools restricted.
+      textOnly: purpose !== 'branch_task',
       // Reports the session id as soon as one exists so callers can keep a
       // cancel-abortable mapping (workflow_activity_state pending rows).
       onSession,
@@ -265,7 +268,7 @@ export function createFlowkitActivities({
     subject?.description ? `Card description: ${subject.description}` : null,
     project?.name ? `Project: ${project.name}` : null,
     ...lines,
-    'Respond with a single JSON object and nothing else.',
+    'Do not call tools. Respond with a single JSON object and nothing else.',
   ].filter((line) => typeof line === 'string' && line.length > 0).join('\n')
 
   const invalidJsonEnvelope = (step, text) => ({

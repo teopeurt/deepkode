@@ -55,7 +55,7 @@ export function SessionDetailView({ pid, sid }: { pid: string; sid: string }) {
   // Return to the view we came from (openSession keeps view in the URL; must not hard-code kanban)
   const back = () => {
     const from = useUi.getState().view;
-    writeHash(pid, from === 'home' ? 'kanban' : from, card?.id ?? null, 'comments');
+    writeHash(pid, from === 'home' ? 'workflow' : from, card?.id ?? null, 'comments');
   };
 
   // Anchor to the bottom (chat view)

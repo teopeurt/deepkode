@@ -290,7 +290,7 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
     async runWorkflowAgent({
       cwd, prompt, projectId, cardId, confirmLocal = false,
       purpose = 'workflow-step', modelSelection, maxTurns = 1,
-      timeoutMs = DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS, onSession,
+      timeoutMs = DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS, onSession, textOnly = false,
     } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length === 0) {
         throw localError('runWorkflowAgent requires a nonempty prompt', 'WORKFLOW_AGENT_INVALID')
@@ -335,7 +335,24 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
           meta: { cwd: localWorkspace ?? cwd },
           agentOptions: selectedRoute ?? defaultRoute,
           setup: async (agentCtx, createdAgent) => {
-            if (localWorkspace) {
+            if (textOnly) {
+              // JSON-only workflow steps (triage, assess_code, plan, synthesize)
+              // must never roam the workspace. Restrict every inherited tool
+              // and add a scoped system instruction; fail closed if tools remain
+              // visible after the restriction.
+              const inherited = agentCtx.tools.getAll(createdAgent)
+              if (inherited.length > 0) agentCtx.tools.restrict({ deny: inherited.map((tool) => tool.name) })
+              const visible = agentCtx.tools.getAll(createdAgent)
+              if (visible.length > 0) {
+                throw Object.assign(new Error('workflow text-only step still has tools'), { code: 'WORKFLOW_AGENT_TOOLS' })
+              }
+              const baseOrder = agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA')
+              agentCtx.systemPrompt.section({
+                name: 'workflow:text-only',
+                order: baseOrder + 10,
+                text: 'This is a text-only workflow step. Do not call tools. Respond with only the requested JSON object and nothing else.',
+              })
+            } else if (localWorkspace) {
               mountLocalFileTools(agentCtx, ensureLocalAdapter(sid, localWorkspace), { sid, workspace: localWorkspace, runs: localRuns, agent: createdAgent })
             }
           },
@@ -349,6 +366,13 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
         if (localLease) { releaseWhenIdle(agent, localWorkspace, sid, localLease); leaseWatched = true }
         await awaitAgentIdle(agent, sid, turns, timeout)
         const events = await agent.session.readEvents()
+        const turnFailure = extractTurnFailure(events)
+        if (turnFailure) {
+          throw Object.assign(new Error(turnFailure.message), {
+            code: turnFailure.code,
+            retryable: turnFailure.retryable,
+          })
+        }
         const text = extractAssistantText(events)
         console.log(`[deepkode-tasks] workflow agent ${sid} purpose=${purpose} cwd=${localWorkspace ?? cwd ?? '-'} finished`)
         return {
@@ -394,6 +418,33 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
   }
 
   console.log('[deepkode-tasks] orchestration service provided: deepkodeTasks')
+}
+
+/** Detect a provider/agent turn failure recorded in the session log.
+ * DSH resolves `whenIdle()` and sets status idle even when the turn ended with
+ * an error event, so an empty assistant reply alone loses the real cause
+ * (e.g. MISSING_CREDENTIAL). Return the last turn/end error as a typed,
+ * bounded failure; missing credentials are non-retryable. */
+function extractTurnFailure(events) {
+  if (!Array.isArray(events)) return null
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i]
+    if (ev?.type !== 'turn/end') continue
+    const reason = ev.reason ?? ev.data?.reason
+    if (reason?.kind !== 'error' && !reason?.error) return null
+    const cause = reason.error ?? {}
+    const code = typeof cause.code === 'string' && cause.code ? cause.code : 'WORKFLOW_AGENT_FAILED'
+    const nonRetryable = ['MISSING_CREDENTIAL', 'MODEL_NOT_CONFIGURED', 'PERMISSION_DENIED', 'AUTH'].includes(code)
+      || cause.retryable === false
+    return {
+      message: typeof cause.message === 'string' && cause.message
+        ? cause.message
+        : 'workflow agent turn failed',
+      code,
+      retryable: !nonRetryable,
+    }
+  }
+  return null
 }
 
 /** Extract the last assistant text from the session log. */

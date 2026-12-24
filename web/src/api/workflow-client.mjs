@@ -62,3 +62,20 @@ export function getWorkflowRequest(runId, { fetchImpl, base } = {}) {
 export function cancelWorkflowRequest(runId, { fetchImpl, base } = {}) {
   return request('POST', `/workflows/${encodeURIComponent(runId)}/cancel`, { fetchImpl, base });
 }
+
+/** GET /api/workflow-definition — the active definition template envelope
+ *  {id, definition, layout, is_default, updated_at, available}. */
+export function getWorkflowDefinitionRequest({ fetchImpl, base } = {}) {
+  return request('GET', '/workflow-definition', { fetchImpl, base });
+}
+
+/** PUT /api/workflow-definition — save {definition, layout?} (validated server-side)
+ *  → envelope; a 400 carries code WORKFLOW_DEFINITION_INVALID. */
+export function saveWorkflowDefinitionRequest(payload, { fetchImpl, base } = {}) {
+  return request('PUT', '/workflow-definition', { body: payload ?? {}, fetchImpl, base });
+}
+
+/** DELETE /api/workflow-definition — delete the stored row (back to the pinned default) → envelope. */
+export function resetWorkflowDefinitionRequest({ fetchImpl, base } = {}) {
+  return request('DELETE', '/workflow-definition', { fetchImpl, base });
+}
