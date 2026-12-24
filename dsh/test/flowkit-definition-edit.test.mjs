@@ -19,6 +19,7 @@ import {
   FLOWKIT_DEFINITION,
   FLOWKIT_DEFINITION_JSON,
   sanitizeWorkflowLayout,
+  validateFlowDefinitionStructure,
   validateWorkflowDefinition,
 } from '../rc3/flowkit-definition.js';
 
@@ -265,6 +266,58 @@ test('validateWorkflowDefinition rejects broken shapes with WORKFLOW_DEFINITION_
     ...def,
     stages: { ...def.stages, execute: { ...def.stages.execute, entry: [{ kind: 'orchestrate', ref: 'engineering', decide: 'notARule' }] } },
   }), /decide/);
+});
+
+test('validateFlowDefinitionStructure accepts arbitrary FlowKit ids/refs and AI steps; Deepkode wrapper stays scoped', () => {
+  const generic = {
+    id: 'review',
+    version: 3,
+    roles: ['author'],
+    initialStage: 'draft',
+    stages: {
+      draft: {
+        pendingRole: 'author',
+        entry: [
+          { kind: 'ai', ref: 'summarize', gate: 'auto', decide: 'isReady' },
+          { kind: 'rule', ref: 'isReady' },
+        ],
+        actions: {
+          submit: { to: 'done', kind: 'signal', status: 'submitted', guards: ['clean'] },
+          reject: { to: 'cancelled' },
+        },
+      },
+      done: { final: true },
+      cancelled: { final: true },
+    },
+  };
+  assert.deepEqual(validateFlowDefinitionStructure(generic), generic);
+
+  // Deepkode's wrapper still applies its own handler catalog/template semantics.
+  assert.throws(
+    () => validateWorkflowDefinition(generic),
+    (e) => e.code === 'WORKFLOW_DEFINITION_INVALID' && /entry step kind 'ai'/.test(e.message),
+  );
+
+  // Generic structural failures carry the FlowKit structural code.
+  const badTarget = {
+    ...generic,
+    stages: { ...generic.stages, draft: { ...generic.stages.draft, actions: { submit: { to: 'nope' } } } },
+  };
+  assert.throws(
+    () => validateFlowDefinitionStructure(badTarget),
+    (e) => e.code === 'FLOWKIT_DEFINITION_INVALID' && /targets unknown stage/.test(e.message),
+  );
+  assert.throws(
+    () => validateFlowDefinitionStructure({ ...generic, initialStage: 'missing' }),
+    (e) => e.code === 'FLOWKIT_DEFINITION_INVALID' && /initialStage/.test(e.message),
+  );
+  assert.throws(
+    () => validateFlowDefinitionStructure({
+      ...generic,
+      stages: { ...generic.stages, draft: { ...generic.stages.draft, entry: [{ kind: 'orchestrate', ref: 'x', gate: 'maybe' }] } },
+    }),
+    (e) => e.code === 'FLOWKIT_DEFINITION_INVALID' && /gate/.test(e.message),
+  );
 });
 
 // ---------- 3. layout sanitizer ----------

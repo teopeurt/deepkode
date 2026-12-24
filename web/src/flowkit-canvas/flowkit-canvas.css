@@ -1,0 +1,125 @@
+/* Generic FlowKit canvas styles (web/src/flowkit-canvas/FlowCanvas.tsx).
+   Moved verbatim from the former `#workflowview` / `.wf-*` block in
+   styles/base.css and renamed to `.fk-*`. Skinning discipline: CSS variables
+   only; React Flow is themed by overriding its --xy-* variables on .fk-flow
+   (the RF stylesheet is imported by the component). Host apps only supply the
+   CSS variable tokens (--canvas/--surface/--line/...). */
+
+.fk-root { flex: 1; overflow: hidden; position: relative; display: flex; min-height: 0; animation: viewIn .22s ease; }
+.fk-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.fk-header {
+  display: flex; align-items: center; gap: var(--sp-4);
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--line); background: var(--surface);
+  flex-wrap: wrap; flex-shrink: 0;
+}
+.fk-heading { display: flex; align-items: baseline; gap: var(--sp-2); white-space: nowrap; }
+.fk-heading b { font-size: var(--fs-lg); }
+.fk-meta { font-size: var(--fs-sm); color: var(--text3); font-family: var(--mono); }
+.fk-banner {
+  display: flex; align-items: center; gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--bg-gray); font-size: var(--fs-sm);
+  min-width: 0; overflow: hidden;
+}
+.fk-banner b { color: var(--text); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fk-banner-status { font-family: var(--mono); color: var(--text2); flex-shrink: 0; }
+.fk-banner-stage { color: var(--text3); font-family: var(--mono); flex-shrink: 0; }
+.fk-banner.idle { color: var(--text3); }
+.fk-banner.ok { background: var(--bg-green); border-color: var(--green); }
+.fk-banner.ok .fk-banner-status { color: var(--green); }
+.fk-banner.bad { background: var(--bg-red); border-color: var(--red); }
+.fk-banner.bad .fk-banner-status { color: var(--red); }
+.fk-banner-reason {
+  color: var(--red); font-size: var(--fs-sm);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  border-left: 1px solid var(--red); padding-left: var(--sp-2);
+}
+.fk-banner { flex: 1; min-width: 0; flex-wrap: nowrap; overflow: hidden; }
+.fk-banner-reason { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fk-actions { display: flex; align-items: center; gap: var(--sp-2); margin-left: auto; }
+.fk-saved { font-size: var(--fs-sm); color: var(--green); font-family: var(--mono); min-width: 0; }
+.fk-saved.error { color: var(--red); }
+.fk-canvas { flex: 1; min-height: 0; position: relative; }
+.fk-flow { width: 100%; height: 100%; }
+
+/* React Flow theme overrides (CSS variables mapped onto the token system) */
+.fk-flow {
+  --xy-background-color: var(--canvas);
+  --xy-background-pattern-dots-color: var(--line);
+  --xy-edge-stroke: var(--line2);
+  --xy-edge-stroke-width: 1.5;
+  --xy-edge-stroke-selected: var(--blue);
+  --xy-connectionline-stroke: var(--line2);
+  --xy-attribution-background-color: transparent;
+  --xy-minimap-background-color: var(--surface);
+  --xy-minimap-mask-background-color: color-mix(in srgb, var(--canvas) 55%, transparent);
+  --xy-minimap-node-background-color: var(--line2);
+  --xy-controls-button-background-color: var(--surface);
+  --xy-controls-button-background-color-hover: var(--bg-gray);
+  --xy-controls-button-color: var(--text2);
+  --xy-controls-button-color-hover: var(--text);
+  --xy-controls-button-border-color: var(--line);
+  --xy-controls-box-shadow: var(--shadow-hover);
+  --xy-handle-background-color: var(--surface);
+  --xy-handle-border-color: var(--line2);
+  --xy-edge-label-background-color: var(--surface);
+  --xy-edge-label-color: var(--text2);
+}
+.fk-flow .react-flow__controls { border-radius: var(--r-md); overflow: hidden; border: 1px solid var(--line); }
+.fk-flow .react-flow__minimap { border-radius: var(--r-md); overflow: hidden; }
+.fk-flow .react-flow__handle { border-radius: 50%; width: 9px; height: 9px; }
+
+/* Custom nodes */
+.fk-node {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line2);
+  border-radius: var(--r-md);
+  padding: var(--sp-2) var(--sp-3);
+  width: 168px;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  box-shadow: none;
+}
+.fk-node .fk-kicker { font-size: var(--fs-xs); color: var(--text3); letter-spacing: .07em; text-transform: uppercase; }
+.fk-node .fk-title { font-size: var(--fs-md); font-weight: 600; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; }
+.fk-node .fk-entry { font-family: var(--mono); font-size: 10px; color: var(--text3); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fk-node .fk-sla { font-family: var(--mono); font-size: var(--fs-xs); color: var(--yellow); margin-top: 2px; }
+.fk-node.fk-phase { width: 150px; border-left-color: var(--blue); }
+.fk-node.fk-extension { width: 150px; border-left-color: var(--blue); }
+.fk-node.fk-terminal.success { border-left-color: var(--green); background: var(--bg-green); }
+.fk-node.fk-terminal.failure { border-left-color: var(--red); background: var(--bg-red); }
+.fk-node.active { border-color: var(--blue); box-shadow: var(--shadow-hover); }
+.fk-node.fk-terminal.active.success { border-color: var(--green); }
+.fk-node.fk-terminal.active.failure { border-color: var(--red); }
+
+/* Definition editor side panel */
+.fk-editor {
+  width: 400px; flex-shrink: 0;
+  display: flex; flex-direction: column; gap: var(--sp-2);
+  border-left: 1px solid var(--line);
+  background: var(--surface2);
+  padding: var(--sp-4);
+  overflow: auto;
+}
+.fk-editor-head { display: flex; align-items: center; justify-content: space-between; }
+.fk-editor .fk-hint { font-size: var(--fs-sm); color: var(--text3); }
+.fk-editor textarea {
+  flex: 1; min-height: 280px;
+  font-family: var(--mono); font-size: var(--fs-sm);
+  line-height: 1.5; white-space: pre;
+  background: var(--surface); color: var(--text);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+  padding: var(--sp-2);
+  resize: vertical;
+}
+.fk-editor textarea:focus { outline: 2px solid var(--blue); outline-offset: 1px; }
+.fk-editor-error {
+  font-size: var(--fs-sm); color: var(--red);
+  background: var(--bg-red); border: 1px solid var(--red);
+  border-radius: var(--r-sm); padding: var(--sp-1) var(--sp-2);
+  word-break: break-all;
+}
+.fk-editor-actions { display: flex; align-items: center; gap: var(--sp-2); }
