@@ -47,31 +47,91 @@ The repository still contains the earlier task-based workspace: a local-first co
 
 ### Prerequisites
 
-- Node.js ≥ 22
-- `DEEPSEEK_API_KEY` (the engine calls DeepSeek)
+- [mise](https://mise.jdx.dev/) (see `AGENTS.md`). `mise.toml` pins Node and pnpm.
+- An API key for at least one of DeepSeek, OpenAI or Anthropic to run model requests. The app can start without a provider key.
 
 ### Start
 
-The legacy engine takes the **engine-plugin form** (the same shape as the official dsh web): all business logic runs as plugins inside the
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) engine process,
-and a single process serves the API + the live event stream. The frontend talks to the engine directly through the Vite proxy.
+The default launcher runs [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) `0.3.0-rc.3` and serves the UI, API and live events from one loopback address. Run these commands from the repository root:
 
 ```bash
-# 1. Engine (dsh/) —— a single process containing all business plugins
-cd dsh && pnpm install
-node launcher.mjs cordis.yml                        # → http://127.0.0.1:3081
-
-# 2. Frontend (web/)
-cd web && pnpm install && pnpm dev                  # → http://127.0.0.1:5173
+mise trust ./mise.toml
+mise install
+mise exec -- pnpm --dir web install --frozen-lockfile
+mise exec -- pnpm --dir web exec vite build
+mise exec -- pnpm --dir dsh/rc3 install --frozen-lockfile
+DEEPKODE_AUTH_FILE="$PWD/dsh/rc3/.state/.deepkode-auth.json" \
+  mise exec -- node dsh/auth-setup.mjs
+mise exec -- node dsh/launcher.mjs
 ```
 
-Open http://127.0.0.1:5173 in a browser → register a project directory → create a card → board / approvals / knowledge base.
-(The Vite proxy forwards `/api` and `/api/events` to 3081 —— the engine is the server; there is no separate product-service process.)
+Open http://127.0.0.1:3081, sign in, and add a provider key in **Settings → Model**. Choose a project default model there or override it in **New chat** before sending a message. The RC3 default writes to separate state; it does not migrate legacy history or mount legacy shell/file tools and agent presets. For fallback and state details, see [the engine guide](dsh/README.md) and [security setup](docs/SECURITY.md).
+
+### Local directory mode (opt-in)
+
+Local directory mode lets one owner edit ordinary folders they control from a card task on the same machine. It is a **path boundary, not an OS sandbox**: edits affect the original directory, the runner stays the engine's OS user, and disabling the mode does not undo edits.
+
+- **Keep it off the Tailscale service.** Enable it only on the direct loopback gateway; never put a proxy in front of it.
+- **Server configuration only** (no browser toggle). From the repository root:
+
+```bash
+mise trust ./mise.toml
+mise install
+mise exec -- pnpm --dir web install --frozen-lockfile
+mise exec -- pnpm --dir web exec vite build
+mise exec -- pnpm --dir dsh/rc3 install --frozen-lockfile
+DEEPKODE_AUTH_FILE="$PWD/dsh/rc3/.state/.deepkode-auth.json" \
+  mise exec -- node dsh/auth-setup.mjs
+
+export DEEPKODE_LOCAL_MODE=1
+export DEEPKODE_FS_ROOTS="$HOME/deepkode-workspaces"   # explicit non-empty list; use the platform path delimiter
+mise exec -- node dsh/launcher.mjs
+```
+
+`DEEPKODE_LOCAL_MODE` accepts only `1` or `0`/unset. In local mode `DEEPKODE_FS_ROOTS` is required and must not overlap Deepkode's source, runtime, state, credentials or model config. Sign in with the owner credential you just set at `http://127.0.0.1:3081`; add an existing folder inside a configured root through **New project**. Root paths are resolved canonically; symlinks and enclosing/protected roots are rejected. A registered folder that later moves is refused.
+
+**What a card can do:** only a card execution gets two text file tools, `read_workspace_text` and `write_workspace_text`, relative to the registered folder. There is no shell, delete, patch interpreter, subagent, automatic worktree, acceptance gate or auto-merge. Ordinary chats remain chat-only. One write-capable run per folder is allowed, including confirmed follow-ups. Before **New card**, **Run**, or a follow-up write, the UI shows **Local · no sandbox**, the exact resolved folder and an explicit confirmation. File changes appear in task detail: a text diff in Git-marker folders and changed paths in plain folders. These edits are already on disk; **run project tests yourself in a terminal**.
+
+**Project memory:** leaving `DEEPKODE_LOCAL_DISTILL_PROVIDER` and `DEEPKODE_LOCAL_DISTILL_MODEL` unset disables model distillation and keeps rule-based note capture with zero distillation model requests. Set both together to opt into a separate memory route; it is checked against the model catalog, mounted without tools, and skipped (never falling back to the task model or DeepSeek) when unavailable. Notes remain project-scoped.
+
+**Model requests still go to your configured provider.** Local mode does not mean local inference, and it does not remove the need for a provider key set in **Settings → Model**.
+
+**Rollback:** stop the engine, unset `DEEPKODE_LOCAL_MODE` (or set it to `0`) and start it again. Worktrees/acceptance/approval compose in normal mode; history, notes and local evidence persist in the configured state stores. Rollback does not reverse files already edited. This first release is verified on Linux only; macOS requires its own smoke test before being claimed.
+
+### FlowKit workflow cards (opt-in Elixir executor)
+
+Workflow cards run a pinned FlowKit definition (`triage → assess → plan → branch tasks → synthesize`) on a co-located **Elixir/OTP FlowKit executor** sidecar. The integration is **off unless `DEEPKODE_FLOWKIT_SOCKET` is set**; without it workflow routes return `503 FLOWKIT_UNAVAILABLE` and every other feature is unchanged.
+
+- **What you need:** PostgreSQL 16 (the executor's only durable store), Elixir 1.18/OTP 27 with `apps/flowkit_exec` deps compiled (`flowkit:` repo), and the same owner setup as local mode. No new npm or Hex dependencies.
+- **Shared configuration (both processes):**
+
+```bash
+export FLOWKIT_SERVICE_SOCKET=/tmp/flowkit-it/flowkit.sock     # gRPC Unix socket (owner-only dir)
+export FLOWKIT_ACTIVITY_SOCKET=/tmp/flowkit-it/activity.sock   # Deepkode activity callback socket
+export FLOWKIT_ACTIVITY_TOKEN="$(openssl rand -hex 32)"        # shared callback token, never logged
+export FLOWKIT_POSTGRES_URL=postgresql://postgres@127.0.0.1:5432/postgres
+export FLOWKIT_SCHEMA=flowkit_deepkode                          # optional, default as shown
+
+# Deepkode side
+export DEEPKODE_FLOWKIT_SOCKET="$FLOWKIT_SERVICE_SOCKET"
+export DEEPKODE_FLOWKIT_ACTIVITY_SOCKET="$FLOWKIT_ACTIVITY_SOCKET"
+export DEEPKODE_FLOWKIT_ACTIVITY_TOKEN="$FLOWKIT_ACTIVITY_TOKEN"
+# optional: DEEPKODE_FLOWKIT_NAMESPACE (deepkode), _WORKER (deepkode-node), _HANDLER_REGISTRY_VERSION (deepkode-v1)
+```
+
+- **Run the sidecar** from the FlowKit repo: `cd apps/flowkit_exec && LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 mix run scripts/deepkode_service.exs` (same env; it connects the store, listens on the socket and removes the socket on shutdown).
+- **Quick start both processes:** `./scripts/run-flowkit-app.sh` starts the persistent PostgreSQL container (`deepkode-flowkit-pg`, `127.0.0.1:55432`), the Elixir sidecar, and Deepkode. Default (`--tailnet`) publishes through Tailscale Serve HTTPS at `https://<tailnet-hostname>:8443/` and runs standard mode (`DEEPKODE_LOCAL_MODE=0`) because local mode is loopback-only. Use `./scripts/run-flowkit-app.sh --local` for local directory mode at `http://127.0.0.1:3081/`; `--rebuild` rebuilds `web/dist`. Press Ctrl+C to stop Deepkode and the sidecar (PostgreSQL stays for the next run).
+- **Run Deepkode** as above (`DEEPKODE_LOCAL_MODE=1` works too — workflow cards obey the local-mode confirmation, workspace and single-writer rules, and run branch tasks one at a time).
+- **Use it:** in the UI, choose engine **FlowKit** on **New card** (or `POST /api/projects/:pid/workflows` with `confirm_local: true` in local mode). The API answers `202 {card_id, run_id}` immediately; card detail shows the workflow stage/status and task rows; `GET /api/workflows/:run_id` and `POST /api/workflows/:run_id/cancel` are the read/cancel surfaces.
+- **Crash behavior:** PostgreSQL holds the run. Restarting Deepkode or the sidecar resumes drivers/runs from durable state; in-flight activities replay by operation key instead of duplicating sessions or file writes; cancel fences late work and aborts the mapped live DSH session.
+- **End-to-end proof:** `scripts/run-flowkit-deepkode-integration.sh` (or `mise exec -- node dsh/rc3/integration-flowkit.mjs`) starts a disposable `--rm` PostgreSQL 16 container, the real sidecar and a real engine against temp state, exercises disabled/503, local-mode confirmation, a full run with one revise round, both restarts, cancel fencing and cleanup, and removes everything in `finally`.
 
 ### Tests
 
 ```bash
-# Engine plugin chain validation (each plugin ships its own cordis composition for validation, see dsh/*.cordis.yml)
+mise exec -- node dsh/rc3/integration-rc3.mjs
+mise exec -- node dsh/rc3/integration-local.mjs --phase all
+bash scripts/run-flowkit-deepkode-integration.sh   # disposable PG 16 + real Elixir FlowKit sidecar + real engine
 ```
 
 ### Tech stack
@@ -86,7 +146,9 @@ Open http://127.0.0.1:5173 in a browser → register a project directory → cre
 
 ```
 dsh/         dsh engine composition + business plugins (api/tasks/board/approval/kb/worktree/model-select)
-  ├─ cordis.yml            main composition (engine process = all services)
+  ├─ launcher.mjs          default engine entry point
+  ├─ rc3/                 default DSH runtime, dependencies and integration test
+  ├─ cordis.yml            legacy fallback composition
   ├─ <prefix>-*.js         business plugins (file names keep the original project prefix) (API / orchestration / projection / approvals / knowledge base / isolation / model switching)
   ├─ agent-presets/        task-level presets such as guard (tools/persona)
   └─ *.cordis.yml          standalone validation compositions for each plugin

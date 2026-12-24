@@ -1,4 +1,4 @@
-// [helmsman] Experiment: orchestrate agents directly inside the engine process (zero ACP patches).
+// [deepkode] Experiment: orchestrate agents directly inside the engine process (zero ACP patches).
 // Validated chain:
 //   1. ctx.agents.create({ sessionId, meta:{cwd}, agentOptions, setup }) —— create a task session inside the engine
 //   2. handle.agent.followup(createUserMessage(...)) —— drive it directly, not through ACP session/prompt
@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 
-export const name = 'helmsman-tasks-probe'
+export const name = 'deepkode-tasks-probe'
 export const inject = ['agents', 'sessions']
 
 export function apply(ctx) {
@@ -32,7 +32,7 @@ async function runProbe(ctx) {
   const agents = ctx.agents
   const sessions = ctx.sessions
   const sid = SessionId(`probe-${randomUUID().slice(0, 8)}`)
-  const cwd = process.env.HELMSMAN_WORKSPACE ?? process.cwd()
+  const cwd = process.env.DEEPKODE_WORKSPACE ?? process.cwd()
   console.log(`[tasks-probe] create agent session=${sid} cwd=${cwd}`)
 
   // 1. Create a task session inside the engine (equivalent to server-ts's "new task")

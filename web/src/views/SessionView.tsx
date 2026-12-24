@@ -15,6 +15,7 @@ import { Markdown } from '../components/Markdown';
 import { ChatPanel, type ChatTab } from '../components/ChatPanel';
 import { PromptBar, type PromptBarHandle, type SlashCommand } from '../components/PromptBar';
 import { SelectionActions, promptFromSelection } from '../components/SelectionActions';
+import { useSessionModel } from '../hooks/useSessionModel';
 
 interface KbHit { id: string; title: string; summary: string }
 
@@ -29,26 +30,16 @@ export function SessionView({ pid }: { pid: string }) {
   // Currently active tab: chat sid / '__new__' (new chat) / '__archived__' (archived) —— decides the highlight
   const [activeTab, setActiveTab] = useState<string>('__new__');
   const [input, setInput] = useState('');
+  const [draftModel, setDraftModel] = useState<{ pid: string; selection: api.ModelSelection } | null>(null);
+  const newChatModel = draftModel?.pid === pid ? draftModel.selection : null;
   const [busy, setBusy] = useState(false);
   const [kbHits, setKbHits] = useState<KbHit[]>([]);
   const [promoteOpen, setPromoteOpen] = useState(false);
   const [promoteTitle, setPromoteTitle] = useState('');
-  // In-chat model switching (persisted in localStorage; takes effect next turn when the engine model plugin reads it)
-  const [selModel, setSelModel] = useState<string | null>(() => {
-    try { return localStorage.getItem('helmsman-chat-model'); } catch { return null; }
+  // Server-backed per-session model selection (confirmed selection lives on the server; no localStorage guess).
+  const sessionModel = useSessionModel(sid, {
+    onCommitted: (selected) => toast(`Model switched to ${selected.provider} / ${selected.model} (takes effect next turn)`),
   });
-  const pickModel = (m: string) => {
-    try { localStorage.setItem('helmsman-chat-model', m); } catch { /* ignore */ }
-    setSelModel(m);
-    // Write to the shared file (the engine model plugin reads it, effective next turn); requires the sid to exist
-    if (sid) {
-      void fetch(`/api/sessions/${encodeURIComponent(sid)}/model`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: m }),
-      }).catch(() => {});
-    }
-    toast(`Switched model to ${m} (takes effect next turn)`);
-  };
   const areaRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<PromptBarHandle>(null);
 
@@ -88,21 +79,23 @@ export function SessionView({ pid }: { pid: string }) {
 
   const send = async () => {
     const v = input.trim();
-    if (!v || busy) return;
+    if (!v || busy || sessionModel.saving) return;
     if (conn !== 'online') { toast('Control actions are disabled while disconnected'); return; }
     setBusy(true);
     setInput('');
     // Lazy creation: only actually create the chat when there is no sid (first message)
     let target = sid;
     if (!target) {
-      target = await useProjection.getState().createChat(pid);
+      target = await useProjection.getState().createChat(pid, newChatModel ?? undefined);
       if (!target) {
+        setInput(v);
         setBusy(false);
         toast('Failed to create chat, see the error banner');
         return;
       }
       setSid(target);
       setActiveTab(target);
+      setDraftModel(null);
     }
     const ok = await useProjection.getState().sendChat(target, v);
     setBusy(false);
@@ -124,7 +117,7 @@ export function SessionView({ pid }: { pid: string }) {
     if (cardId) {
       toast('Promoted to task: context goes into the brief, the engine runs it automatically');
       setPromoteOpen(false);
-      writeHash(pid, 'kanban', cardId, 'comments');
+      writeHash(pid, 'workflow', cardId, 'comments');
       setSid(null);
       setActiveTab('__new__');
       setInput('');
@@ -318,8 +311,20 @@ export function SessionView({ pid }: { pid: string }) {
               mentions={kbHits.map((h) => ({ id: h.id, title: h.title, sub: h.summary?.slice(0, 60) }))}
               onMentionQuery={(q) => void searchKb(q)}
               commands={commands}
-              model={selModel || task?.model}
-              onModelChange={pickModel}
+              modelSelection={sid ? sessionModel.selected : newChatModel}
+              modelOptions={sessionModel.models}
+              effectiveModel={task?.model}
+              modelLoading={sessionModel.selectedLoading}
+              modelLoadError={sessionModel.selectedError}
+              modelSaving={sessionModel.saving}
+              modelSaveError={sessionModel.saveError}
+              modelOptionsLoading={sessionModel.modelsLoading}
+              modelOptionsError={sessionModel.modelsError}
+              modelDisabled={busy}
+              modelDisabledReason={busy ? 'Wait for the current send to finish.' : undefined}
+              onModelSelect={sid ? sessionModel.selectModel : (selection) => setDraftModel({ pid, selection })}
+              onModelRetry={sessionModel.retry}
+              onModelReloadOptions={sessionModel.reloadModels}
               actions={(
                 <>
                   <button type="button" className="pbar-tool" disabled={!hasThread} onClick={() => setPromoteOpen(true)} title="Promote to task">Promote</button>

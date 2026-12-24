@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Helmsman icon PNG generator.
+"""Deepkode icon PNG generator.
 
 The geometry matches web/public/favicon.svg exactly (the vector master is the SVG; this script only rasterizes it).
 Downsamples a 512px supersampled master with LANCZOS to each target size, keeping small sizes crisp.

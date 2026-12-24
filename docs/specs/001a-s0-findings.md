@@ -37,7 +37,7 @@ DeepCode 2.3.1 was installed from PyPI into an isolated tool directory with a th
 2. **The NDJSON event stream carries no thread or turn id.** Events have only `id` and `msg`. The session id appears on stderr at the end, or on stdout only with `--detach`. Use the RPC interface to learn ids.
 3. **A client death does not stop the work.** Cancellation must be an explicit `turn/interrupt` and wait for `interrupted`.
 4. **An interrupted turn is not a failed turn.** After a service crash the activity should start a new turn (new `messageId`) in the same thread and worktree, telling the agent to continue.
-5. **The service starts itself on port 3081**, the port Helmsman's engine uses. They cannot run together.
+5. **The service starts itself on port 3081**, the port Deepkode's engine uses. They cannot run together.
 
 ## 4. Things tried that did not work
 

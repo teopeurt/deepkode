@@ -3,7 +3,7 @@
 //   tokens?  a subset of the 25-key palette (the tokens field of theme.json) —— only overrides the keys the skin has; the rest fall back to the built-in theme
 //   css?     theme.css, arbitrary CSS overrides (full makeovers rely on it)
 //   bg?      background image (DataURL or URL)
-// How it is applied: token overrides via CSSOM setProperty; css via a dynamic <style id="helmsman-skin"> injection;
+// How it is applied: token overrides via CSSOM setProperty; css via a dynamic <style id="deepkode-skin"> injection;
 //   background via body style; one-click restore = remove everything.
 import { TK_MAP, type TokenKey } from './themes';
 
@@ -21,10 +21,10 @@ export interface UserSkin {
   createdAt: number;
 }
 
-const LS_SKINS = 'helmsman-skins';
-const LS_ACTIVE = 'helmsman-skin-active';
+const LS_SKINS = 'deepkode-skins';
+const LS_ACTIVE = 'deepkode-skin-active';
 
-const STYLE_ID = 'helmsman-skin';
+const STYLE_ID = 'deepkode-skin';
 
 /** Read the user skin table (localStorage, tolerates corruption) */
 export function loadSkins(): Record<string, UserSkin> {

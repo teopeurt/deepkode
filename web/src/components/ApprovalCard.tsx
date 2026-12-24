@@ -1,6 +1,6 @@
 // Responsibility: approval card (port of Beautiful UI's "Approval Card", MIT © Shane Levine) ——
 //   card-ifies "what it needs + why + how long it has been stuck"; a decision (approve/reject) carries a comment; the comment and "remember" are local component state, passed up via onDecide.
-// Theme: reuses Helmsman's 25 semantic tokens (surface/line/text*/bg*/shadow-hover); no Tailwind, no new dependencies.
+// Theme: reuses Deepkode's 25 semantic tokens (surface/line/text*/bg*/shadow-hover); no Tailwind, no new dependencies.
 import { useState } from 'react';
 import { Icon, type IconName } from './icons';
 import { Markdown } from './Markdown';

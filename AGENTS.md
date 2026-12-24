@@ -1,50 +1,14 @@
-# Helmsman environment conventions for agents
+# Deepkode toolchain
 
-This repository's toolchain is managed by **Nix flake + direnv (nix-direnv)**, not nvm / Homebrew / a global Node.
-
-## Load the environment first, then decide whether something is missing
-
-An agent's non-interactive shell does **not** run zsh's `direnv hook`, so a bare `which node` / `which pnpm` is often empty. That does not mean the tools aren't installed on this machine, and you should never:
-
-- install Node with nvm / fnm / volta
-- install Node with Homebrew / apt
-- substitute the Node bundled with Cursor / Zed, or `corepack`
-- edit the user's `~/.zshrc` / nix config
-
-The right way is to load this repository's direnv first, then run the command:
+Use [mise](https://mise.jdx.dev/) from the repository root. `mise.toml` pins Node and pnpm for the web app and the RC3 engine. No host-wide Node installation or shell hook is required.
 
 ```bash
-# Single command (recommended)
-direnv exec . <command>
-
-# Inject PATH into the current shell (later commands all use the Nix environment)
-eval "$(direnv export bash)"
+mise trust ./mise.toml
+mise install
+mise exec -- pnpm --dir web install --frozen-lockfile
+mise exec -- pnpm --dir dsh/rc3 install --frozen-lockfile
+mise exec -- pnpm --dir web exec vite build
+mise exec -- node dsh/launcher.mjs
 ```
 
-Once loaded you should see something like:
-
-- `node` → Nix's Node.js 22 (currently 22.23.2)
-- `pnpm` → Nix's pnpm (currently 11.20.0)
-
-If `direnv exec .` fails: run `direnv allow` at the repository root first; do not install a toolchain yourself.
-
-## Machine-local files (do not commit, do not delete)
-
-These are the developer's local environment and are already in `.gitignore`:
-
-| Path | Purpose |
-|---|---|
-| `.envrc` | `use flake .` (the direnv entry point) |
-| `.direnv/` | the devShell cached by nix-direnv |
-| `flake.nix` / `flake.lock` | the local flake (if present) |
-
-It's normal not to see `flake.nix` in the repository: the environment lives on the local machine and is not checked into git.
-
-## Everyday commands
-
-Run them all from the repository root, through direnv:
-
-```bash
-direnv exec . bash -lc 'cd dsh && pnpm install'
-direnv exec . bash -lc 'cd web && pnpm dev'
-```
+Run the RC3 acceptance test with `mise exec -- node dsh/rc3/integration-rc3.mjs`. For the legacy composition only, install its dependencies separately with Node 22 (`mise exec node@22.23.2 -- pnpm --dir dsh install --frozen-lockfile`).

@@ -4,10 +4,11 @@ import { useUi, writeHash } from '../../store/ui';
 import { useProjection } from '../../store/projection';
 import { Icon } from '../icons';
 import { Button } from '../Button';
+import { logout } from '../../api/auth';
 
 const VIEW_LABEL: Record<string, string> = {
-  projhome: 'Home', kanban: 'Board', chat: 'Chat',
-  sessions: 'History', graph: 'Graph', kb: 'Knowledge', files: 'Files', metrics: 'Metrics',
+  projhome: 'Home', workflow: 'Workflow', chat: 'Chat',
+  sessions: 'History', kb: 'Knowledge', files: 'Files', metrics: 'Metrics',
 };
 
 export function Topbar() {
@@ -83,6 +84,9 @@ export function Topbar() {
           </Button>
         </>
       ) : null}
+      <Button variant="quiet" mini title="Sign out (Shift-click: sign out everywhere)" onClick={(e) => { void logout(e.shiftKey); }}>
+        Sign out
+      </Button>
     </header>
   );
 }

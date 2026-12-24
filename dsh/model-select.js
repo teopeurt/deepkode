@@ -1,13 +1,13 @@
-// [helmsman] In-session model switching plugin (native engine-ecosystem form, not an ACP patch).
+// [deepkode] In-session model switching plugin (native engine-ecosystem form, not an ACP patch).
 // How it works: dsh-agent's official installModelSelection(agentCtx, selection) —— attaches a mutable selection
 // to the agent's request routing (agent/request + system-prompt/assemble waterfall);
 // a change to selection.current takes effect on the next turn. Same model-switching mechanism as the official web / dsh-tui.
 // This plugin: on agent/inbox/claimed (the agent received a message and is about to start a request), read this
-// session's selected model from a shared file → update that agent's selection. The shared file is written by the Helmsman server.
+// session's selected model from a shared file → update that agent's selection. The shared file is written by the Deepkode server.
 import { readFileSync } from 'node:fs'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 
-const MODEL_FILE = process.env.HELMSMAN_MODEL_FILE ?? '.helmsman/model-selection.json'
+const MODEL_FILE = process.env.DEEPKODE_MODEL_FILE ?? '.deepkode/model-selection.json'
 const DEFAULT_PROVIDER = 'deepseek-official'
 
 /** Read the shared file: { [sessionId]: model } (tolerates corruption). */
@@ -20,7 +20,7 @@ function readSelection() {
   }
 }
 
-export const name = 'helmsman-model-select'
+export const name = 'deepkode-model-select'
 export const inject = ['agents']
 
 export function apply(ctx) {

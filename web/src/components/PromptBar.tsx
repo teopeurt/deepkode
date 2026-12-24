@@ -1,10 +1,12 @@
 // Responsibility: prompt bar (port of Beautiful UI's "Prompt Bar", MIT © Shane Levine) ——
 //   auto-growing input + @ source mentions + / slash commands + model chip + voice input + send.
-//   A pure display/input component: search, commands and sending are all passed up via callbacks; the model chip only shows the current model (no fake dropdown without a switching API).
+//   A pure display/input component: search, commands and sending are all passed up via callbacks.
+//   The model chip renders only the server-confirmed selection; a null selection is shown as "Default", never as a confirmed choice.
 import {
   forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState,
-  type KeyboardEvent, type ReactNode,
+  type KeyboardEvent as ReactKeyboardEvent, type ReactNode,
 } from 'react';
+import type { ModelOption, ModelSelection } from '../api/client';
 
 export interface MentionItem {
   id: string | number;
@@ -89,12 +91,28 @@ interface Props {
   onMentionQuery?: (q: string) => void;
   mentionEmpty?: string;
   commands?: SlashCommand[];
-  /** Current model name (display only; no fake picker without a switching API) */
-  model?: string;
-  /** Available models (shown in the model menu) */
-  models?: string[];
-  /** Model selection callback (the caller persists it + it takes effect next turn) */
-  onModelChange?: (model: string) => void;
+  /** Server-confirmed selection for the current session; null = no explicit selection (task default) */
+  modelSelection?: ModelSelection | null;
+  /** Provider/model routes offered by GET /api/models */
+  modelOptions?: ModelOption[];
+  /** Effective task model — shown only as labelled context, never as a confirmed selection */
+  effectiveModel?: string;
+  /** True while the session's confirmed selection is loading */
+  modelLoading?: boolean;
+  modelLoadError?: string | null;
+  /** True while PUT /api/sessions/:sid/model is in flight */
+  modelSaving?: boolean;
+  modelSaveError?: string | null;
+  modelOptionsLoading?: boolean;
+  modelOptionsError?: string | null;
+  /** No session exists yet (e.g. a new chat before its first message) */
+  modelDisabled?: boolean;
+  modelDisabledReason?: string;
+  /** Commit a provider/model choice; the caller updates state only after server confirmation */
+  onModelSelect?: (selection: ModelSelection) => void;
+  /** Retry the last failed selection load or save */
+  onModelRetry?: () => void;
+  onModelReloadOptions?: () => void;
   /** Collaboration mode name (Agent / Auto etc., display only) */
   mode?: string;
   /** Extra actions on the left of the toolbar (promote to task etc.) */
@@ -115,9 +133,20 @@ export const PromptBar = forwardRef<PromptBarHandle, Props>(function PromptBar({
   onMentionQuery,
   mentionEmpty = 'No matches',
   commands = [],
-  model,
-  models = ['deepseek-v4-flash', 'deepseek-v4-pro'],
-  onModelChange,
+  modelSelection = null,
+  modelOptions = [],
+  effectiveModel,
+  modelLoading = false,
+  modelLoadError = null,
+  modelSaving = false,
+  modelSaveError = null,
+  modelOptionsLoading = false,
+  modelOptionsError = null,
+  modelDisabled = false,
+  modelDisabledReason,
+  onModelSelect,
+  onModelRetry,
+  onModelReloadOptions,
   mode = 'Agent',
   actions,
   extra,
@@ -270,7 +299,7 @@ export const PromptBar = forwardRef<PromptBarHandle, Props>(function PromptBar({
 
   useEffect(() => () => { recRef.current?.abort(); }, []);
 
-  const onKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const onKey = (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
     if (menuOpen && shown.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -302,6 +331,44 @@ export const PromptBar = forwardRef<PromptBarHandle, Props>(function PromptBar({
   };
 
   const sendOk = !disabled && !busy && !!value.trim();
+
+  // Model picker state derived from server-confirmed values only (never from task/model defaults).
+  const providerNeeded = (() => {
+    if (!modelSelection) return false;
+    const providers = Array.from(new Set(modelOptions.map((o) => o.provider)));
+    if (providers.length === 0) return false;
+    if (providers.length > 1) return true;
+    if (providers[0] !== modelSelection.provider) return true;
+    return modelOptions.some((o) => o.model === modelSelection.model && o.provider !== modelSelection.provider);
+  })();
+  const selectedLabel = modelSelection
+    ? (providerNeeded ? `${modelSelection.provider} / ${modelSelection.model}` : modelSelection.model)
+    : null;
+  const chipLabel = modelDisabled
+    ? 'Default'
+    : modelSelection
+      ? (selectedLabel ?? modelSelection.model)
+      : modelLoading
+        ? 'Loading…'
+        : modelLoadError
+          ? 'Model error'
+          : 'Default';
+  const canChoose = !modelDisabled
+    && !modelLoading
+    && !modelSaving
+    && !modelLoadError
+    && !modelOptionsLoading
+    && !modelOptionsError;
+  const selectionError = modelSaveError || modelLoadError;
+  const modelNote = modelDisabled
+    ? (modelDisabledReason ?? 'No session yet — the model can be chosen once the session exists')
+    : modelLoading
+      ? 'Loading the session selection…'
+      : modelLoadError
+        ? 'Selection could not be verified. Retry before choosing a model.'
+        : modelSelection
+          ? `Confirmed selection: ${modelSelection.provider} / ${modelSelection.model}. Takes effect from the next turn.`
+          : `No session-specific selection. Task default${effectiveModel ? ` (${effectiveModel})` : ''} is effective — not a confirmed selection.`;
 
   return (
     <div className={'pbar' + (variant === 'pill' ? ' pill' : '')} data-listening={listening || undefined}>
@@ -405,30 +472,63 @@ export const PromptBar = forwardRef<PromptBarHandle, Props>(function PromptBar({
           <button
             type="button"
             className={'pbar-chip' + (openMenu === 'model' ? ' open' : '')}
-            title="Current model"
+            title={modelSelection ? `${modelSelection.provider} / ${modelSelection.model}` : (modelDisabledReason ?? 'No session-specific model selected (using task default)')}
+            aria-haspopup="menu"
+            aria-expanded={openMenu === 'model'}
+            aria-label={`Session model: ${chipLabel}`}
+            disabled={modelSaving}
+            data-model-chip={modelSelection ? `${modelSelection.provider}/${modelSelection.model}` : ''}
             onClick={() => setOpenMenu(openMenu === 'model' ? null : 'model')}
           >
-            <span className="pbar-chip-model">{model || 'deepseek-v4-flash'}</span>
-            <ChevronIcon />
+            <span className="pbar-chip-model">{chipLabel}</span>
+            {modelSaving ? <span className="pbar-chip-saving">saving…</span> : <ChevronIcon />}
           </button>
           {openMenu === 'model' ? (
-            <div className="pbar-dropdown" role="menu">
-              {models.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  role="menuitem"
-                  className={'pbar-dd-item' + (m === (model || 'deepseek-v4-flash') ? ' cur' : '')}
-                  onClick={() => {
-                    setOpenMenu(null);
-                    if (m !== (model || 'deepseek-v4-flash')) onModelChange?.(m);
-                  }}
-                >
-                  <span>{m}</span>
-                  {(m === (model || 'deepseek-v4-flash')) ? <span className="pbar-dd-check">✓</span> : null}
-                </button>
-              ))}
-              <div className="pbar-dd-note">Takes effect from the next turn after switching (no new session needed)</div>
+            <div className="pbar-dropdown model" role="menu" aria-label="Session model">
+              {modelOptionsLoading && modelOptions.length === 0 ? (
+                <div className="pbar-empty">Loading models…</div>
+              ) : null}
+              {modelOptionsError ? (
+                <div className="pbar-empty err" role="alert">
+                  <span>{modelOptionsError}</span>
+                  {onModelReloadOptions ? (
+                    <button type="button" className="pbar-linkbtn" onClick={onModelReloadOptions}>Retry</button>
+                  ) : null}
+                </div>
+              ) : null}
+              {!modelOptionsLoading && !modelOptionsError && modelOptions.length === 0 ? (
+                <div className="pbar-empty">No models available</div>
+              ) : null}
+              {modelOptions.map((o) => {
+                const isCur = !!modelSelection
+                  && modelSelection.provider === o.provider
+                  && modelSelection.model === o.model;
+                return (
+                  <button
+                    key={o.provider + '\u0000' + o.model}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isCur}
+                    className={'pbar-dd-item' + (isCur ? ' cur' : '')}
+                    disabled={!canChoose}
+                    data-model-provider={o.provider}
+                    data-model-id={o.model}
+                    onClick={() => {
+                      if (!canChoose) return;
+                      setOpenMenu(null);
+                      if (!isCur) onModelSelect?.(o);
+                    }}
+                  >
+                    <span className="pbar-dd-main">
+                      <span className="pbar-dd-model">{o.model}</span>
+                      <span className="pbar-dd-provider">{o.provider}</span>
+                    </span>
+                    {isCur ? <span className="pbar-dd-check">✓</span> : null}
+                  </button>
+                );
+              })}
+              {modelSaving ? <div className="pbar-empty">Saving…</div> : null}
+              <div className="pbar-dd-note">{modelNote}</div>
             </div>
           ) : null}
         </div>
@@ -468,6 +568,14 @@ export const PromptBar = forwardRef<PromptBarHandle, Props>(function PromptBar({
           )}
         </button>
       </div>
+      {selectionError ? (
+        <div className="pbar-model-error" role="alert" data-model-error>
+          <span>{selectionError}</span>
+          {onModelRetry ? (
+            <button type="button" className="pbar-model-retry" onClick={onModelRetry}>Retry</button>
+          ) : null}
+        </div>
+      ) : null}
       {extra}
     </div>
   );

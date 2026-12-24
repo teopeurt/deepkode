@@ -1,3 +1,3 @@
 name: Command guard
-description: Mounts the command-level allowlist (dangerous commands such as rm/sudo/git push are sent for human approval). Helmsman internal preset; the product service enables it by passing presetId when needed.
+description: Mounts the command-level allowlist (dangerous commands such as rm/sudo/git push are sent for human approval). Deepkode internal preset; the product service enables it by passing presetId when needed.
 order: 30

@@ -9,14 +9,16 @@ import { useProjection, effectiveStatus, waitingLabel, type TaskState } from '..
 import { listApprovals, decideApproval } from '../api/client';
 import { Button } from '../components/Button';
 import { TrajectoryView } from './TrajectoryView';
+import { SessionLog, SessionLogFailure } from '../components/SessionLog';
 import { Markdown } from '../components/Markdown';
 import { Thinking, type ThinkRow } from '../components/Thinking';
 import { StreamingText } from '../components/StreamingText';
 import { LoadingState } from '../components/LoadingState';
 import { PromptBar, type PromptBarHandle, type SlashCommand } from '../components/PromptBar';
 import { SelectionActions, promptFromSelection } from '../components/SelectionActions';
+import { useSessionModel } from '../hooks/useSessionModel';
 
-type SessionTab = 'chat' | 'trajectory';
+type SessionTab = 'chat' | 'trajectory' | 'log';
 
 /** Fold the activity stream into messages: user comments; text = agent body; think = one turn's reasoning + tools grouped together */
 interface Msg {
@@ -36,19 +38,10 @@ export function SessionDetailView({ pid, sid }: { pid: string; sid: string }) {
   const [tab, setTab] = useState<SessionTab>('chat');
   const [input, setInput] = useState('');
   const [kbHits, setKbHits] = useState<{ id: string; title: string; summary: string }[]>([]);
-  // In-session model switching (persisted per sid; the engine model plugin reads it via the shared file, effective next turn)
-  const [selModel, setSelModel] = useState<string | null>(() => {
-    try { return localStorage.getItem('helmsman-session-model:' + sid); } catch { return null; }
+  // Server-backed per-session model selection (confirmed selection only; no localStorage or optimistic success).
+  const sessionModel = useSessionModel(sid, {
+    onCommitted: (selected) => toast(`Model switched to ${selected.provider} / ${selected.model} (takes effect next turn)`),
   });
-  const pickModel = (m: string) => {
-    try { localStorage.setItem('helmsman-session-model:' + sid, m); } catch { /* ignore */ }
-    setSelModel(m);
-    void fetch(`/api/sessions/${encodeURIComponent(sid)}/model`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: m }),
-    }).catch(() => {});
-    toast(`Switched model to ${m} (takes effect next turn)`);
-  };
   const scrollRef = useRef<HTMLDivElement>(null);
   const barRef = useRef<PromptBarHandle>(null);
 
@@ -62,7 +55,7 @@ export function SessionDetailView({ pid, sid }: { pid: string; sid: string }) {
   // Return to the view we came from (openSession keeps view in the URL; must not hard-code kanban)
   const back = () => {
     const from = useUi.getState().view;
-    writeHash(pid, from === 'home' ? 'kanban' : from, card?.id ?? null, 'comments');
+    writeHash(pid, from === 'home' ? 'workflow' : from, card?.id ?? null, 'comments');
   };
 
   // Anchor to the bottom (chat view)
@@ -71,6 +64,11 @@ export function SessionDetailView({ pid, sid }: { pid: string; sid: string }) {
       scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
     }
   }, [task?.activities.length, task?.comments?.length, stream, tab]);
+
+  // Backfill this session's REST projection (including server-derived diagnostics) on mount / session change.
+  useEffect(() => {
+    if (sid) void useProjection.getState().loadTask(sid);
+  }, [sid]);
 
   const send = async (raw?: string) => {
     const v = (raw ?? input).trim();
@@ -209,13 +207,16 @@ export function SessionDetailView({ pid, sid }: { pid: string; sid: string }) {
           </span>
         </div>
         <div className="sd-tabs">
-          {(['chat', 'trajectory'] as SessionTab[]).map((t) => (
+          {(['chat', 'trajectory', 'log'] as SessionTab[]).map((t) => (
             <button key={t} className={'sd-tab' + (tab === t ? ' active' : '')} onClick={() => setTab(t)}>
-              {t === 'chat' ? 'Chat' : 'Trajectory'}
+              {t === 'chat' ? 'Chat' : t === 'trajectory' ? 'Trajectory' : 'Log'}
             </button>
           ))}
         </div>
       </header>
+
+      {/* Latest safe failure summary near the header; full timeline lives in the Log tab */}
+      <SessionLogFailure diagnostics={task?.diagnostics} />
 
       {tab === 'chat' ? (
         <div className="sd-chat" ref={scrollRef}>
@@ -274,6 +275,15 @@ export function SessionDetailView({ pid, sid }: { pid: string; sid: string }) {
             ) : null}
           </SelectionActions>
         </div>
+      ) : tab === 'log' ? (
+        <div className="sd-log">
+          <SessionLog
+            sessionId={sid}
+            diagnostics={task?.diagnostics}
+            loading={!task}
+            onRefresh={() => useProjection.getState().loadTask(sid)}
+          />
+        </div>
       ) : (
         <div className="sd-traj">
           {task ? <TrajectoryView task={task} stream={stream} /> : <div className="ph-empty">Task not loaded</div>}
@@ -291,8 +301,18 @@ export function SessionDetailView({ pid, sid }: { pid: string; sid: string }) {
           mentions={kbHits.map((h) => ({ id: h.id, title: h.title, sub: h.summary?.slice(0, 60) }))}
           onMentionQuery={(q) => void searchKb(q)}
           commands={commands}
-          model={selModel || task?.model}
-          onModelChange={pickModel}
+          modelSelection={sessionModel.selected}
+          modelOptions={sessionModel.models}
+          effectiveModel={task?.model}
+          modelLoading={sessionModel.selectedLoading}
+          modelLoadError={sessionModel.selectedError}
+          modelSaving={sessionModel.saving}
+          modelSaveError={sessionModel.saveError}
+          modelOptionsLoading={sessionModel.modelsLoading}
+          modelOptionsError={sessionModel.modelsError}
+          onModelSelect={sessionModel.selectModel}
+          onModelRetry={sessionModel.retry}
+          onModelReloadOptions={sessionModel.reloadModels}
         />
       </footer>
     </div>

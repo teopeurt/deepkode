@@ -47,6 +47,24 @@ export interface Comment {
   at: number;                 // epoch ms
 }
 
+/** Safe diagnostic timeline entry derived server-side from persisted session events */
+export type DiagnosticKind = 'started' | 'completed' | 'cancelled' | 'failed';
+
+export interface DiagnosticEntry {
+  seq: number;
+  at: number;
+  turn: number;
+  kind: DiagnosticKind;
+  message?: string;
+  status?: number;
+  code?: string;
+}
+
+export interface TaskDiagnostics {
+  entries: DiagnosticEntry[];
+  truncated: boolean;
+}
+
 /** Execution = session (D1.2 1:1); TaskState is the execution unit of a board card (the N in 1 card N executions) */
 export interface TaskState {
   id: string;                 // = dsh session id (opaque, the UI does not parse it)
@@ -72,6 +90,14 @@ export interface TaskState {
   isolated?: boolean;
   /** Task-level isolated workspace (git worktree) */
   worktree?: { path: string; branch: string } | null;
+  /** Confirmed local-directory writes (original folder, no sandbox) */
+  local_workspace?: {
+    path: string;
+    changes: { path: string; kind: 'created' | 'modified'; diff?: string }[];
+    truncated: boolean;
+  } | null;
+  /** Bounded, server-sanitized diagnostic timeline (latest 100 events; older history flagged by truncated) */
+  diagnostics?: TaskDiagnostics;
 }
 
 /** Waiting discriminated union (§2.5): non-null = the task is paused awaiting a decision */
@@ -109,6 +135,8 @@ export interface CardState {
   created_at?: number;
   execution_count?: number;
   project_id?: string;
+  /** FlowKit workflow summary (GET /api/cards/:id carries it when a run is linked; null otherwise) */
+  workflow?: api.WorkflowSummary | null;
 }
 
 export interface Project {
@@ -276,15 +304,17 @@ interface ProjectionState {
   conn: ConnState;
   maxEventSeq: number;                                // WS event seq watermark
   activeSessionId: string | null;                     // WS session event boundary (usage attribution)
+  localMode: boolean;
   revision: number;                                   // +1 on any projection change (subscribed to by views / debounced refresh)
   loadProjects: () => Promise<void>;
+  loadLocalMode: () => Promise<void>;
   loadProject: (pid: string) => Promise<void>;
   loadCard: (cardId: string) => Promise<void>;
-  loadTask: (sid: string) => Promise<void>;
+  loadTask: (sid: string) => Promise<boolean>;
   /** Simple chats (group A) */
   loadChats: (pid: string) => Promise<void>;
   loadChat: (sid: string, pid?: string) => Promise<void>;
-  createChat: (pid: string) => Promise<string | null>;
+  createChat: (pid: string, modelSelection?: api.ModelSelection) => Promise<string | null>;
   sendChat: (sid: string, text: string) => Promise<boolean>;
   renameChat: (sid: string, title: string) => Promise<boolean>;
   forkChat: (sid: string, pid?: string) => Promise<string | null>;
@@ -299,6 +329,8 @@ interface ProjectionState {
   /** Mark status manually (drag / manually mark done / failed / to-do) */
   markCardStatus: (cardId: string, status: 'Done' | 'Failed' | 'Pending') => Promise<boolean>;
   cancelTask: (sid: string) => Promise<boolean>;
+  /** Cancel a linked FlowKit workflow run (POST /api/workflows/:runId/cancel) */
+  cancelWorkflow: (runId: string) => Promise<boolean>;
   postComment: (sid: string, text: string) => Promise<boolean>;
   /** Register a project explicitly (POST /api/projects) → refresh the project list → return the registration result */
   registerProject: (path: string, name?: string) => Promise<Project | null>;
@@ -321,6 +353,7 @@ export const useProjection = create<ProjectionState>((set, get) => ({
   conn: 'offline',
   maxEventSeq: 0,
   activeSessionId: null,
+  localMode: false,
   revision: 0,
 
   loadProjects: async () => {
@@ -334,6 +367,13 @@ export const useProjection = create<ProjectionState>((set, get) => ({
     } catch (e) {
       set({ loading: false, error: e instanceof Error ? e.message : String(e) });
     }
+  },
+
+  loadLocalMode: async () => {
+    try {
+      const r = await api.getLocalMode();
+      set({ localMode: r.enabled === true });
+    } catch { set({ localMode: false }); }
   },
 
   loadProject: async (pid) => {
@@ -392,9 +432,9 @@ export const useProjection = create<ProjectionState>((set, get) => ({
     }
   },
 
-  createChat: async (pid) => {
+  createChat: async (pid, modelSelection) => {
     try {
-      const r = await api.createChat(pid);
+      const r = await api.createChat(pid, modelSelection);
       set((s) => ({ revision: s.revision + 1 }));
       await get().loadChats(pid);
       return r.session_id;
@@ -475,7 +515,7 @@ export const useProjection = create<ProjectionState>((set, get) => ({
       set((s) => ({ revision: s.revision + 1 }));
       // The chat became a card: refresh the project (card list) + clear the chat summary
       const pid = Object.keys(get().chatList).find((k) => get().chats[k]?.[sid]);
-      await get().loadProject(pid || 'helmsman');
+      await get().loadProject(pid || 'deepkode');
       return r.card_id;
     } catch (e) {
       set({ error: e instanceof Error ? e.message : String(e) });
@@ -497,26 +537,42 @@ export const useProjection = create<ProjectionState>((set, get) => ({
   loadTask: async (sid) => {
     try {
       const t = await api.getTask(sid);
-      set((s) => {
-        // Look up the owning card by sid (scan executions in the cards dictionary)
-        for (const pid of Object.keys(s.cards)) {
-          for (const cardId of Object.keys(s.cards[pid])) {
-            if (s.cards[pid][cardId].executions[sid]) {
-              return {
-                cards: {
-                  ...s.cards,
-                  [pid]: {
-                    ...s.cards[pid],
-                    [cardId]: { ...s.cards[pid][cardId], executions: { ...s.cards[pid][cardId].executions, [sid]: t } },
-                  },
+      const s = get();
+      // Look up the owning card by sid (scan executions in the cards dictionary)
+      for (const pid of Object.keys(s.cards)) {
+        for (const cardId of Object.keys(s.cards[pid])) {
+          if (s.cards[pid][cardId].executions[sid]) {
+            set({
+              cards: {
+                ...s.cards,
+                [pid]: {
+                  ...s.cards[pid],
+                  [cardId]: { ...s.cards[pid][cardId], executions: { ...s.cards[pid][cardId].executions, [sid]: t } },
                 },
-              };
-            }
+              },
+            });
+            return true;
           }
         }
-        return {};
-      });
-    } catch { /* a failed single-task fetch does not block the rest */ }
+      }
+      // Simple chats live outside cards: update the chat container if this session is already loaded
+      for (const pid of Object.keys(s.chats)) {
+        if (s.chats[pid]?.[sid]) {
+          set({ chats: { ...s.chats, [pid]: { ...s.chats[pid], [sid]: t } } });
+          return true;
+        }
+      }
+      // A chat may be listed but not yet loaded in full: attach the fresh TaskState under its project
+      for (const pid of Object.keys(s.chatList)) {
+        if (s.chatList[pid]?.some((c) => c.session_id === sid)) {
+          set({ chats: { ...s.chats, [pid]: { ...(s.chats[pid] ?? {}), [sid]: t } } });
+          return true;
+        }
+      }
+      return false;
+    } catch { /* a failed single-task fetch does not block the rest */
+      return false;
+    }
   },
 
   createCard: async (pid, input) => {
@@ -533,7 +589,16 @@ export const useProjection = create<ProjectionState>((set, get) => ({
 
   forkExecution: async (cardId, fromExecutionId) => {
     try {
-      const r = await api.forkExecution(cardId, fromExecutionId);
+      const s = get();
+      let path = '';
+      for (const pid of Object.keys(s.cards)) {
+        if (s.cards[pid]?.[cardId]) { path = s.projects[pid]?.path ?? ''; break; }
+      }
+      if (s.localMode) {
+        const ok = window.confirm(`Local · no sandbox\n\nContinue editing the original directory?\n${path}\n\nChanges affect the original directory, not a copy. There is no sandbox isolation, and tests run manually.`);
+        if (!ok) return null;
+      }
+      const r = await api.forkExecution(cardId, fromExecutionId, s.localMode);
       set((s) => ({ revision: s.revision + 1 }));
       await get().loadCard(cardId);
       return r.session_id;
@@ -580,9 +645,32 @@ export const useProjection = create<ProjectionState>((set, get) => ({
     }
   },
 
+  cancelWorkflow: async (runId) => {
+    try {
+      const ok = await api.cancelWorkflow(runId);
+      if (ok) set((s) => ({ revision: s.revision + 1 }));
+      return ok;
+    } catch (e) {
+      set({ error: e instanceof Error ? e.message : String(e) });
+      return false;
+    }
+  },
+
   postComment: async (sid, text) => {
     try {
-      const ok = await api.postComment(sid, text);
+      const s = get();
+      let path = '';
+      for (const pid of Object.keys(s.cards)) {
+        for (const cardId of Object.keys(s.cards[pid])) {
+          if (s.cards[pid][cardId].executions[sid]) { path = s.projects[pid]?.path ?? ''; break; }
+        }
+        if (path) break;
+      }
+      if (s.localMode && path) {
+        const ok = window.confirm(`Local · no sandbox\n\nContinue editing the original directory?\n${path}\n\nChanges affect the original directory, not a copy. There is no sandbox isolation, and tests run manually.`);
+        if (!ok) return false;
+      }
+      const ok = await api.postComment(sid, text, s.localMode && Boolean(path));
       if (ok) set((s) => ({ revision: s.revision + 1 }));
       return ok;
     } catch (e) {

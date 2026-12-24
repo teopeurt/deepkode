@@ -1,4 +1,4 @@
-# [helmsman] Concise-coding preset: minimal tool set + concise persona —— demonstrates assembling each task's session from a preset.
+# [deepkode] Concise-coding preset: minimal tool set + concise persona —— demonstrates assembling each task's session from a preset.
 - id: persona
   name: '@deepseek-ai/dsh-persona'
   config:

@@ -40,6 +40,8 @@ export interface CardSummary {
   milestone?: string | null;
   execution_count: number;
   created_at?: number;
+  /** Linked FlowKit run summary (present when a workflow run is linked to the card). */
+  workflow?: WorkflowSummary | null;
   latest?: {
     session_id: string;
     status: string;
@@ -81,6 +83,10 @@ export interface CreateCardInput {
   deps?: string[]; // dependency contract: ids of existing cards in the same project (must be completed before this one)
   calibrate?: boolean; // D1.6 moment ①: calibrate the requirement first (AI proposes acceptance criteria → confirm → write back), then execute
   budget?: number; // execution budget in CNY (opt-in; Waiting{cost} suspends on overspend)
+  confirm_local?: boolean;
+}
+export function getLocalMode(): Promise<{ enabled: boolean }> {
+  return req('/local-mode');
 }
 export async function createCard(pid: string, input: CreateCardInput): Promise<{ card_id: string; session_id: string }> {
   const res = await fetch(BASE + '/projects/' + encodeURIComponent(pid) + '/cards', {
@@ -95,6 +101,116 @@ export async function createCard(pid: string, input: CreateCardInput): Promise<{
   return (await res.json()) as { card_id: string; session_id: string };
 }
 
+// ---------- FlowKit workflows (plan Task 7; spec §6 "API and UI") ----------
+// The wire contract lives in workflow-client.mjs (dependency-free JS, exercised by
+// node --test with a stubbed fetch); these typed wrappers are the surface the UI imports.
+// @ts-expect-error workflow-client.mjs ships no type declarations (allowJs is off by design)
+import { startWorkflowRequest, getWorkflowRequest, cancelWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
+
+/** One branch/plan task row from a FlowKit run snapshot (tolerant: FlowKit owns the shape). */
+export interface WorkflowTask {
+  id?: string;
+  title?: string;
+  agent?: string;
+  status?: string;
+  summary?: string;
+  [k: string]: unknown;
+}
+
+/** Workflow summary attached to a card (GET /api/cards/:id carries it when a run is linked). */
+export interface WorkflowSummary {
+  run_id: string;
+  card_id?: string;
+  status: string;
+  stage: string;
+  tasks?: WorkflowTask[];
+}
+
+/** GET /api/workflows/:runId —— Deepkode linkage + latest FlowKit snapshot (stage/status/tasks). */
+export interface WorkflowRunDetail extends WorkflowSummary {
+  project_id?: string;
+  /** Full latest FlowKit run snapshot (bounded JSON; FlowKit-owned). */
+  workflow?: Record<string, unknown>;
+}
+
+/** POST /api/projects/:pid/workflows body (local mode requires confirm_local). */
+export interface StartWorkflowInput {
+  title: string;
+  description?: string;
+  confirm_local?: boolean;
+}
+
+/** Start a FlowKit workflow card → 202 {card_id, run_id} (work continues in the background). */
+export async function startWorkflow(pid: string, input: StartWorkflowInput): Promise<{ card_id: string; run_id: string }> {
+  return (await startWorkflowRequest(pid, input)) as { card_id: string; run_id: string };
+}
+
+/** GET /api/workflows/:runId —— workflow run detail. */
+export function getWorkflow(runId: string): Promise<WorkflowRunDetail> {
+  return getWorkflowRequest(runId) as Promise<WorkflowRunDetail>;
+}
+
+/** POST /api/workflows/:runId/cancel —— cancel the run (FlowKit marks cancelled first, late work is fenced). */
+export async function cancelWorkflow(runId: string): Promise<boolean> {
+  const r = (await cancelWorkflowRequest(runId)) as { ok?: boolean };
+  return r.ok === true;
+}
+
+// ---------- Workflow definition template (editable; edits apply to NEW runs only) ----------
+
+/** Definition stage/entry/action shape (Spec §4; tolerant — the engine validates). */
+export interface WorkflowDefinitionStage {
+  steady?: boolean;
+  final?: boolean;
+  entry?: { kind: string; ref: string; gate?: string; decide?: string; [k: string]: unknown }[];
+  actions?: Record<string, { to: string; kind?: string; [k: string]: unknown }>;
+  sla?: { after?: string; escalate?: { action: string } };
+  [k: string]: unknown;
+}
+
+export interface WorkflowDefinitionShape {
+  id: string;
+  version: number;
+  roles?: string[];
+  initialStage: string;
+  initialStatus?: string;
+  stages: Record<string, WorkflowDefinitionStage>;
+  [k: string]: unknown;
+}
+
+/** Saved canvas position for one graph node. */
+export interface WorkflowNodePos { x: number; y: number }
+
+/** GET/PUT/DELETE /api/workflow-definition envelope. */
+export interface WorkflowDefinitionEnvelope {
+  id: string;
+  definition: WorkflowDefinitionShape;
+  layout: Record<string, WorkflowNodePos>;
+  is_default: boolean;
+  updated_at: number | null;
+  available: boolean;
+}
+
+export interface SaveWorkflowDefinitionInput {
+  definition: WorkflowDefinitionShape;
+  layout?: Record<string, WorkflowNodePos>;
+}
+
+/** GET /api/workflow-definition —— the active template envelope (served even when the executor is disabled). */
+export function getWorkflowDefinition(): Promise<WorkflowDefinitionEnvelope> {
+  return getWorkflowDefinitionRequest() as Promise<WorkflowDefinitionEnvelope>;
+}
+
+/** PUT /api/workflow-definition —— save the validated definition (+ layout) → envelope; 400 on invalid. */
+export function saveWorkflowDefinition(input: SaveWorkflowDefinitionInput): Promise<WorkflowDefinitionEnvelope> {
+  return saveWorkflowDefinitionRequest(input) as Promise<WorkflowDefinitionEnvelope>;
+}
+
+/** DELETE /api/workflow-definition —— reset to the pinned Spec §4 default → envelope. */
+export function resetWorkflowDefinition(): Promise<WorkflowDefinitionEnvelope> {
+  return resetWorkflowDefinitionRequest() as Promise<WorkflowDefinitionEnvelope>;
+}
+
 /** POST /api/cards/:cardId/status —— mark status manually (state machine design: drag / manually mark done / failed / to-do) */
 export async function markStatus(cardId: string, status: 'Done' | 'Failed' | 'Pending'): Promise<boolean> {
   const res = await fetch(BASE + '/cards/' + encodeURIComponent(cardId) + '/status', {
@@ -107,11 +223,11 @@ export async function markStatus(cardId: string, status: 'Done' | 'Failed' | 'Pe
 
 /** POST /api/cards/:cardId/executions —— start a new execution generation on a card (fork: derived from from_execution_id);
  *  new session = new execution; the original execution's event stream is kept for diffing. */
-export async function forkExecution(cardId: string, fromExecutionId?: string): Promise<{ session_id: string; forked_from?: string | null }> {
+export async function forkExecution(cardId: string, fromExecutionId?: string, confirmLocal = false): Promise<{ session_id: string; forked_from?: string | null }> {
   const res = await fetch(BASE + '/cards/' + encodeURIComponent(cardId) + '/executions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(fromExecutionId ? { from_execution_id: fromExecutionId } : {}),
+    body: JSON.stringify({ ...(fromExecutionId ? { from_execution_id: fromExecutionId } : {}), ...(confirmLocal ? { confirm_local: true } : {}) }),
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
@@ -141,11 +257,11 @@ export function getTask(sid: string): Promise<TaskState> {
 
 /** POST /api/tasks/:sid/comments —— comments = the only control channel (comments are control: instructions / guidance / decisions);
  *  the server sends it to the engine via ACP session/prompt; WS user/message + assistant/message flow back into the comment thread. */
-export async function postComment(sid: string, text: string): Promise<boolean> {
+export async function postComment(sid: string, text: string, confirmLocal = false): Promise<boolean> {
   const res = await fetch(BASE + '/tasks/' + encodeURIComponent(sid) + '/comments', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text }),
+    body: JSON.stringify({ text, ...(confirmLocal ? { confirm_local: true } : {}) }),
   });
   if (!res.ok) throw new Error('comment ' + res.status);
   const data = (await res.json()) as { ok?: boolean };
@@ -453,8 +569,10 @@ export interface ChatSummary {
 }
 
 /** POST /api/projects/:pid/chats —— create a standalone chat (not attached to a card) */
-export async function createChat(pid: string): Promise<{ session_id: string }> {
-  const res = await fetch(BASE + '/projects/' + encodeURIComponent(pid) + '/chats', { method: 'POST' });
+export async function createChat(pid: string, modelSelection?: ModelSelection): Promise<{ session_id: string }> {
+  const res = await fetch(BASE + '/projects/' + encodeURIComponent(pid) + '/chats', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ modelSelection }),
+  });
   if (!res.ok) throw new Error(`${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
   return (await res.json()) as { session_id: string };
 }
@@ -539,4 +657,85 @@ export async function saveChatToKb(sid: string, title?: string): Promise<{ note_
   });
   if (!res.ok) throw new Error(`${res.status} ${(await res.text().catch(() => '')).slice(0, 200)}`);
   return (await res.json()) as { note_id: string };
+}
+
+// ---------- Per-session model selection (server-backed; no optimistic client state) ----------
+// Contract:
+//   GET  /api/models                  -> { models: [{ provider, model }] }
+//   GET  /api/sessions/:sid/model     -> { selected: { provider, model } | null }
+//   PUT  /api/sessions/:sid/model     -> { selected: { provider, model } }
+//   Errors: 404 unknown session, 400 unsupported model, 409 session not live.
+
+export interface ModelSelection {
+  provider: string;
+  model: string;
+}
+
+export interface ModelOption extends ModelSelection {}
+
+/** HTTP error carrying the status so callers can distinguish 404 / 400 / 409. */
+export class ApiRequestError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'ApiRequestError';
+    this.status = status;
+  }
+}
+
+function isModelSelection(value: unknown): value is ModelSelection {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return typeof v.provider === 'string' && v.provider.length > 0
+    && typeof v.model === 'string' && v.model.length > 0;
+}
+
+async function responseError(res: Response): Promise<ApiRequestError> {
+  let detail = res.statusText || 'Request failed';
+  try {
+    const body = await res.text();
+    if (body) detail = body.slice(0, 200);
+  } catch { /* ignore */ }
+  return new ApiRequestError(res.status, detail);
+}
+
+/** GET /api/models —— available provider/model routes */
+export async function listModels(): Promise<ModelOption[]> {
+  const res = await fetch(BASE + '/models', { headers: { Accept: 'application/json' } });
+  if (!res.ok) throw await responseError(res);
+  const data = (await res.json()) as { models?: unknown };
+  if (!Array.isArray(data?.models)) throw new ApiRequestError(500, 'Invalid model list response');
+  const seen = new Set<string>();
+  const out: ModelOption[] = [];
+  for (const item of data.models) {
+    if (!isModelSelection(item)) continue;
+    const key = item.provider + '\u0000' + item.model;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ provider: item.provider, model: item.model });
+  }
+  return out;
+}
+
+/** GET /api/sessions/:sid/model —— the session's confirmed selection (null when none was chosen) */
+export async function getSessionModel(sid: string): Promise<ModelSelection | null> {
+  const res = await fetch(BASE + '/sessions/' + encodeURIComponent(sid) + '/model', { headers: { Accept: 'application/json' } });
+  if (!res.ok) throw await responseError(res);
+  const data = (await res.json()) as { selected?: unknown };
+  if (data?.selected === null || data?.selected === undefined) return null;
+  if (!isModelSelection(data.selected)) throw new ApiRequestError(500, 'Invalid session model response');
+  return { provider: data.selected.provider, model: data.selected.model };
+}
+
+/** PUT /api/sessions/:sid/model —— commit a selection; resolves with the server-confirmed selection */
+export async function putSessionModel(sid: string, selection: ModelSelection): Promise<ModelSelection> {
+  const res = await fetch(BASE + '/sessions/' + encodeURIComponent(sid) + '/model', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ provider: selection.provider, model: selection.model }),
+  });
+  if (!res.ok) throw await responseError(res);
+  const data = (await res.json()) as { selected?: unknown };
+  if (!isModelSelection(data?.selected)) throw new ApiRequestError(500, 'Invalid session model response');
+  return { provider: data.selected.provider, model: data.selected.model };
 }

@@ -1,9 +1,11 @@
 // Responsibility: UI routing/navigation store —— three-pane navigation state + modal toggles + toasts.
-// The hash-routing contract matches the prototype: #pid=&view=&open=&tab= (view: home|projhome|kanban|chat|graph|kb|files).
+// The hash-routing contract matches the prototype: #pid=&view=&open=&tab= (view: home|projhome|workflow|chat|kb|files; legacy graph/kanban map to workflow).
 import { create } from 'zustand';
 
-export type ViewId = 'home' | 'projhome' | 'kanban' | 'chat' | 'sessions' | 'graph' | 'kb' | 'files' | 'metrics' | 'experiment' | 'approvals';
-export type DrawerTab = 'comments' | 'brief' | 'artifact' | 'trajectory';
+// 'kanban'/'graph' are legacy members kept only so the retired KanbanView/GraphView
+// files still typecheck; navigation maps them to 'workflow' (App.parseHash).
+export type ViewId = 'home' | 'projhome' | 'workflow' | 'kanban' | 'chat' | 'sessions' | 'graph' | 'kb' | 'files' | 'metrics' | 'experiment' | 'approvals';
+export type DrawerTab = 'comments' | 'brief' | 'artifact' | 'trajectory' | 'log';
 
 interface ToastItem {
   id: number;
@@ -47,20 +49,20 @@ export const useUi = create<UiState>((set, get) => ({
   openId: null,
   tab: 'comments',
   sessionId: null,
-  sideOpen: (() => { try { return localStorage.getItem('helmsman-side') !== '0'; } catch { return true; } })(),
+  sideOpen: (() => { try { return localStorage.getItem('deepkode-side') !== '0'; } catch { return true; } })(),
   sideQ: '',
   settingsOpen: false,
   newTaskOpen: false,
   dirOpen: false,
   pendingProjects: (() => {
-    try { return JSON.parse(localStorage.getItem('helmsman-pending') || '{}'); } catch { return {}; }
+    try { return JSON.parse(localStorage.getItem('deepkode-pending') || '{}'); } catch { return {}; }
   })(),
   toasts: [],
 
   setRoute: (p) => set((s) => ({ ...s, ...p })),
   toggleSide: () => {
     const v = !get().sideOpen;
-    try { localStorage.setItem('helmsman-side', v ? '1' : '0'); } catch { /* ignore */ }
+    try { localStorage.setItem('deepkode-side', v ? '1' : '0'); } catch { /* ignore */ }
     set({ sideOpen: v });
   },
   setSideQ: (q) => set({ sideQ: q }),
@@ -69,13 +71,13 @@ export const useUi = create<UiState>((set, get) => ({
   setDirOpen: (v) => set({ dirOpen: v }),
   addPendingProject: (id, name, path) => set((s) => {
     const pendingProjects = { ...s.pendingProjects, [id]: { id, name, path } };
-    try { localStorage.setItem('helmsman-pending', JSON.stringify(pendingProjects)); } catch { /* ignore */ }
+    try { localStorage.setItem('deepkode-pending', JSON.stringify(pendingProjects)); } catch { /* ignore */ }
     return { pendingProjects };
   }),
   removePendingProject: (id) => set((s) => {
     const pendingProjects = { ...s.pendingProjects };
     delete pendingProjects[id];
-    try { localStorage.setItem('helmsman-pending', JSON.stringify(pendingProjects)); } catch { /* ignore */ }
+    try { localStorage.setItem('deepkode-pending', JSON.stringify(pendingProjects)); } catch { /* ignore */ }
     return { pendingProjects };
   }),
   openDetail: (sid, tab) => set({ openId: sid, tab: tab || 'comments' }),

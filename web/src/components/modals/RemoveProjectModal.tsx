@@ -1,5 +1,5 @@
 // Responsibility: remove-project confirmation dialog —— two levels: remove only (recoverable; sessions archived + restored on re-import) /
-// full cleanup (deletes helmsman-side sessions and records). The user's project directory/files are never touched in either mode.
+// full cleanup (deletes deepkode-side sessions and records). The user's project directory/files are never touched in either mode.
 import { useState } from 'react';
 import { Modal } from '../Modal';
 import { Button } from '../Button';
@@ -36,7 +36,7 @@ export function RemoveProjectModal({ pid, name, onClose }: { pid: string; name: 
       </div>
       <div className="set-body">
         <div className="note" style={{ marginBottom: 12 }}>
-          Neither mode <b>deletes your project directory or files</b>; only helmsman-side data (task records, session logs, settings) is affected.
+          Neither mode <b>deletes your project directory or files</b>; only deepkode-side data (task records, session logs, settings) is affected.
         </div>
         <div className="set-row">
           <div className="lbl">
@@ -50,7 +50,7 @@ export function RemoveProjectModal({ pid, name, onClose }: { pid: string; name: 
         <div className="set-row">
           <div className="lbl">
             Full cleanup
-            <div className="desc">Deletes helmsman-side session logs and records; cannot be undone</div>
+            <div className="desc">Deletes deepkode-side session logs and records; cannot be undone</div>
           </div>
           <Button variant="ghost" mini disabled={busy !== null} onClick={() => void doRemove('purge')} style={{ color: 'var(--red)' }}>
             {busy === 'purge' ? 'Cleaning up…' : 'Full cleanup'}

@@ -41,7 +41,7 @@ export function ProjectHomeView({ pid }: { pid: string }) {
   const name = project?.name ?? pending?.name ?? pid;
   const path = project?.path ?? pending?.path ?? '';
 
-  const goView = (view: 'kanban' | 'chat' | 'graph' | 'kb' | 'files') => {
+  const goView = (view: 'workflow' | 'chat' | 'kb' | 'files') => {
     useUi.getState().setRoute({ view, openId: null, tab: 'comments' });
     writeHash(pid, view, null, 'comments');
   };
@@ -66,6 +66,21 @@ export function ProjectHomeView({ pid }: { pid: string }) {
     })();
     return () => { alive = false; };
   }, [pid]);
+
+  const switchBranch = async (branch: string) => {
+    try {
+      const r = await fetch(`/api/projects/${encodeURIComponent(pid)}/checkout`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ branch }),
+      });
+      const data = (await r.json().catch(() => ({}))) as { error?: string };
+      if (!r.ok) { toast('Could not switch branch: ' + (data.error ?? r.status).toString().slice(0, 120)); return; }
+      toast('Switched to ' + branch);
+      const rs = await fetch(`/api/projects/${encodeURIComponent(pid)}/repo-status`);
+      if (rs.ok) setRepo((await rs.json()) as typeof repo);
+    } catch (e) {
+      toast('Could not switch branch: ' + (e instanceof Error ? e.message : String(e)).slice(0, 80));
+    }
+  };
 
   const lastText = (c: CardState): string => {
     const e = latestExecution(c);
@@ -176,7 +191,10 @@ export function ProjectHomeView({ pid }: { pid: string }) {
                   <div className="repo-sec">
                     <div className="repo-sec-t">Branches</div>
                     {repo.branches.map((b) => (
-                      <div key={b.name} className={'repo-branch-item' + (b.current ? ' cur' : '')}>
+                      <div key={b.name} className={'repo-branch-item' + (b.current ? ' cur' : '')}
+                        style={b.current ? undefined : { cursor: 'pointer' }}
+                        title={b.current ? 'Current branch' : 'Switch to ' + b.name}
+                        onClick={b.current ? undefined : () => void switchBranch(b.name)}>
                         <span className="repo-dot">{b.current ? '●' : '○'}</span>
                         <span className="repo-bname">{b.name}</span>
                       </div>

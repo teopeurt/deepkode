@@ -1,26 +1,28 @@
 #!/usr/bin/env node
-// helmsman engine launcher: boots our cordis.yml with dsh-app-boot.
-// Usage: node launcher.mjs [path/to/cordis.yml] (default ./cordis.yml)
-// stdout is reserved for ACP JSON-RPC; diagnostics go to stderr.
-
+// RC3 is the default. Explicit custom Cordis files retain the legacy engine.
 import { existsSync } from 'node:fs'
-import { boot, installFailLoud, loadLayeredEnv, resolveConfigPath } from '@deepseek-ai/dsh-app-boot'
+import { resolve } from 'node:path'
 
-const NAME = 'helmsman'
-installFailLoud(NAME)
-// Layered loading: inherited environment > project .env (cwd) > Harness home .env (~/.dsh/.env, contains DEEPSEEK_API_KEY)
-loadLayeredEnv(NAME)
-
-const requested = process.env['HELMSMAN_CORDIS'] ?? process.argv[2] ?? './cordis.yml'
-const configPath = resolveConfigPath(requested, undefined)
-if (!existsSync(configPath)) {
-  process.stderr.write(`usage: node launcher.mjs <path/to/cordis.yml>\n`)
-  process.exit(1)
+const requested = process.env.DEEPKODE_CORDIS ?? process.argv[2]
+const defaultConfig = resolve(import.meta.dirname, 'cordis.yml')
+if (!requested || requested === 'cordis.yml' || resolve(requested) === defaultConfig) {
+  await import('./rc3/deepkode-rc3.mjs')
+} else {
+  const { boot, installFailLoud, loadLayeredEnv, resolveConfigPath } = await import('@deepseek-ai/dsh-app-boot')
+  const name = 'deepkode'
+  installFailLoud(name)
+  loadLayeredEnv(name)
+  const configPath = resolveConfigPath(requested === '--legacy' ? defaultConfig : requested, undefined)
+  if (!existsSync(configPath)) throw new Error('Legacy Cordis configuration not found')
+  const ctx = await boot(name, configPath)
+  let closing = false
+  const close = async () => {
+    if (closing) return
+    closing = true
+    await ctx.fiber.dispose()
+    process.exit(0)
+  }
+  process.stdin.on('end', close)
+  process.on('SIGTERM', close)
+  process.on('SIGINT', close)
 }
-
-// boot mounts the full composition. stdin EOF and SIGTERM → dispose the root context → graceful exit
-// (flushes persistence; otherwise an external SIGKILL would lose trailing events).
-const ctx = await boot(NAME, configPath)
-const disposeAndExit = () => { void ctx.fiber.dispose().then(() => process.exit(0)) }
-process.stdin.on('end', disposeAndExit)
-process.on('SIGTERM', disposeAndExit)

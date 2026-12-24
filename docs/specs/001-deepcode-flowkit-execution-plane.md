@@ -2,7 +2,7 @@
 
 **Status:** v0.3. v0.2 was approved; the S0 amendments and the S1 scope were approved on the basis of `001a-s0-findings.md`. Nothing is built beyond the S0 probes. v0.3 changes only §3, §4.1 to §4.4, §6, §10 (S0 and S1 rows and the stop conditions), D3, and §15; where an amendment is more precise than its wording in the findings, §15 says so.
 **Depends on:** Spec A (`gate: auto`) and Spec B (`orchestrate`), both implemented on the local, **unpushed** FlowKit branch `feat/auto-gated-ai-steps` (`51dcb7c`, `bbe959b`). FlowKit 1.1.0 is not published, so this work links to a local checkout until it is.
-**Replaces:** Helmsman's engine (`dsh/` plugins). Helmsman is retired, not fixed. Nothing has been deleted yet: that happens on this branch only after S0 gives a go.
+**Replaces:** Deepkode's engine (`dsh/` plugins). Deepkode is retired, not fixed. Nothing has been deleted yet: that happens on this branch only after S0 gives a go.
 **Lives in:** `teopeurt/deepkode`, on branch `claude/deepcode-flowkit-execution-plane` (decision D6, made by the project owner). Specs A and B live with FlowKit, not here.
 **Nature of this document:** a design plus a time-boxed spike plan. It has more unknowns than Specs A and B; §3 lists which statements are verified and which are not.
 
@@ -58,7 +58,7 @@ Run an autonomous, production-grade engineering workflow in which:
 
 ## 2a. Domain model: Input, Triage, Project, Task, Memory
 
-The product keeps Helmsman's central idea (projects, tasks, memory) and runs it on the architecture above.
+The product keeps Deepkode's central idea (projects, tasks, memory) and runs it on the architecture above.
 
 ```
 Input ──▶ Triage ──▶ Project ──▶ Task ──▶ Memory
@@ -73,7 +73,7 @@ Input ──▶ Triage ──▶ Project ──▶ Task ──▶ Memory
 | **Triage** | Turns an input into a decision: discard, answer, merge into an existing task, ask a human, or create a task in a project. | **One shared FlowKit flow** for every input type (§9a). Source-specific differences are data and pre-processing, not separate flows. |
 | **Project** | The long-lived unit of context and policy. **It may span several repositories.** | A registry record, not a workflow: repos, per-repo check commands, conventions, autonomy and budget policy, allowed channels, model overrides, SLAs, memory namespace. |
 | **Task** | One unit of work in one project. | One FlowKit workflow (the plan, critique, execute, security, review flow of §8). `subject.id` is the task id and `subject.organizationId` is the project id. |
-| **Memory** | What the project has learned, kept across tasks. | A Memory service with Helmsman's trust model (§9b). |
+| **Memory** | What the project has learned, kept across tasks. | A Memory service with Deepkode's trust model (§9b). |
 
 ### Projects that span several repositories
 
@@ -111,7 +111,7 @@ A project lists its repositories, each with a remote, a default branch, and its 
 | U7 | Usage reporting? | **Yes.** `model_usage_recorded` events carry token counts. A new thread also makes one extra non-streamed model call. |
 | U8 | Restart mid-turn? | A killed **client** leaves the turn running; `turn/interrupt` stops it. A killed **service** leaves the turn `interrupted` with its history, not resumed. |
 | U9 | Multi-root workspaces? | **No**: one `workspacePath` per thread. |
-| U10 | Embedding model for English and mixed content | **Deferred to S6.** Helmsman's `bge-small-zh-v1.5` is Chinese-only and is not carried over. |
+| U10 | Embedding model for English and mixed content | **Deferred to S6.** Deepkode's `bge-small-zh-v1.5` is Chinese-only and is not carried over. |
 
 **Behaviours the worker must handle (found in S0):**
 
@@ -119,7 +119,7 @@ A project lists its repositories, each with a remote, a default branch, and its 
 2. **Events carry no thread or turn id**; obtain ids from the RPC interface.
 3. **A dead client does not stop its turn.**
 4. **An interrupted turn is not a failed turn**; see §4.3.
-5. **The service starts itself on port 3081**, the port Helmsman's engine uses, so they cannot run together.
+5. **The service starts itself on port 3081**, the port Deepkode's engine uses, so they cannot run together.
 
 ## 4. The activity contract
 
@@ -245,7 +245,7 @@ Properties:
 
 ## 9b. Memory service
 
-Memory is a service with a defined interface, taken from Helmsman's knowledge base design (not its code, which had unwired parts: metrics were never saved, and two features were no-ops).
+Memory is a service with a defined interface, taken from Deepkode's knowledge base design (not its code, which had unwired parts: metrics were never saved, and two features were no-ops).
 
 **Note model:** `id`, `projectId`, optional `repoScope`, `title`, `content[]`, `tags`, `keywords`, `summary`, `antiPatterns[]`, `applicability`, `links`, `source { kind, ref }`, `validFrom`, `validUntil`, `invalidatedBy`, `version`, `trust`, `origin`, timestamps.
 
@@ -285,9 +285,9 @@ Memory is a service with a defined interface, taken from Helmsman's knowledge ba
 
 **Stop conditions:** if U1 and U3 both fail (they did not, S0), or S1 cannot reach zero duplicates, stop and reconsider before building more. If shell checks cannot run unattended under `ask` and a per-task container is not acceptable, stop and decide D3 again before S2.
 
-## 11. Retiring Helmsman
+## 11. Retiring Deepkode
 
-Retired: `dsh/` plugins, the SQLite schema, the board projection. Kept as **design**, rebuilt in this project: projects, tasks and the knowledge base (§2a, §9b). Lost unless rebuilt: the kanban/approvals UI. For the spike, use the Temporal UI for workflow state and DeepCode's Web client for session detail. A purpose-built status page, and whether to keep Helmsman's web front end on top of FlowKit state, is decision D5 and is deferred. Port 3081 is used by both the old Helmsman engine and the DeepCode service; the engine is not run alongside.
+Retired: `dsh/` plugins, the SQLite schema, the board projection. Kept as **design**, rebuilt in this project: projects, tasks and the knowledge base (§2a, §9b). Lost unless rebuilt: the kanban/approvals UI. For the spike, use the Temporal UI for workflow state and DeepCode's Web client for session detail. A purpose-built status page, and whether to keep Deepkode's web front end on top of FlowKit state, is decision D5 and is deferred. Port 3081 is used by both the old Deepkode engine and the DeepCode service; the engine is not run alongside.
 
 ## 12. Decisions needed
 
@@ -316,7 +316,7 @@ Retired: `dsh/` plugins, the SQLite schema, the board projection. Kept as **desi
 
 | Question | Decision |
 |---|---|
-| Memory: service with Helmsman's trust model, or DeepCode's files only? | A service with Helmsman's trust model (§9b). |
+| Memory: service with Deepkode's trust model, or DeepCode's files only? | A service with Deepkode's trust model (§9b). |
 | Does a Project span one repository or several? | Several (§2a). |
 | One triage flow or one per input type? | One shared flow (§9a). |
 

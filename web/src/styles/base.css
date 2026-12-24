@@ -3,7 +3,7 @@
  * 1px line separators; no heavy shadows (hover 0 2px 10px subtle shadow); status colors are semantic pastels only.
  *
  * ★ Skinning discipline (recorded constraint, see docs-archive/skin-system-v1.md):
- *   Helmsman will support "skins" in the future (skin = token overrides + CSS injection). Therefore:
+ *   Deepkode will support "skins" in the future (skin = token overrides + CSS injection). Therefore:
  *   1) all visual properties go through CSS variables (--canvas/--text/--r-* / --sp-* etc.); hard-coded color values (#fff/rgba) are forbidden;
  *   2) layout sizes (width/height/spacing) prefer variables or relative units so skins can override them;
  *   3) component styles are concentrated in identifiable blocks of base.css, not scattered across JSX/inline styles;
@@ -189,7 +189,8 @@ svg.ic.sm { width: 13px; height: 13px; }
 
 /* ---------- View switcher (segmented) ---------- */
 .toolbar { display: flex; align-items: center; justify-content: center; padding: 10px 20px 12px; position: relative; }
-.toolbar .hint { position: absolute; right: 20px; font-size: 11.5px; color: var(--text3); }
+.toolbar { flex-wrap: wrap; row-gap: 6px; }
+.toolbar .hint { position: static; flex-basis: 100%; text-align: center; order: 3; font-size: 11.5px; color: var(--text3); }
 /* View switcher: sliding pill tabs (absolutely positioned active indicator + elastic slide, pure CSS) */
 .viewswitch {
   position: relative; display: inline-flex; align-items: center;
@@ -847,6 +848,11 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
   border: 1px solid var(--line2); border-radius: var(--r-lg); padding: 22px;
   box-shadow: var(--shadow-float);
 }
+.modal-box:not(.wide) {
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
 .modal-box.wide { width: 560px; padding: 0; overflow: hidden; }
 .modal-box h3 { font-size: 15px; font-weight: 700; margin-bottom: 16px; letter-spacing: -.01em; }
 .field { margin-bottom: 14px; }
@@ -890,13 +896,16 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
 .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
 
 /* Settings */
+.set-shell { display: flex; flex-direction: column; max-height: calc(100dvh - 32px); }
+.set-head, .set-tabs { flex-shrink: 0; }
 .set-head { display: flex; align-items: center; padding: 16px 18px 12px; border-bottom: 1px solid var(--line); }
 .set-head h3 { margin-bottom: 0; flex: 1; }
-.set-tabs { display: flex; gap: 2px; padding: 10px 14px 0; border-bottom: 1px solid var(--line); }
+.set-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: 10px 14px 0; border-bottom: 1px solid var(--line); }
 .set-tab { font-size: 12.5px; padding: 5px 12px; border: none; background: transparent; color: var(--text2); cursor: pointer; border-radius: 7px 7px 0 0; font-family: var(--font); }
 .set-tab:hover { color: var(--text); background: var(--bg-gray); }
 .set-tab.active { color: var(--text); background: var(--bg-gray); font-weight: 500; }
-.set-body { padding: 14px 18px 18px; max-height: 52vh; overflow-y: auto; }
+.set-body { min-height: 0; min-width: 0; padding: 14px 18px 18px; overflow-y: auto; overscroll-behavior: contain; }
+.set-body select { max-width: 100%; }
 .set-row { display: flex; align-items: center; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .set-row:last-child { border-bottom: none; }
 .set-row .lbl { flex: 1; min-width: 0; }
@@ -1171,6 +1180,43 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
   background: transparent; border-top: none;
 }
 .sd-input .pbar { max-width: 720px; margin: 0 auto; }
+.sd-log { flex: 1; overflow-y: auto; padding: var(--sp-4) var(--sp-5); }
+
+/* Shared read-only Session Log (TaskDetailDrawer + SessionDetailView) */
+.slog { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.slog-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.slog-title { font-size: 10px; font-weight: 700; letter-spacing: .1em; color: var(--text3); text-transform: uppercase; }
+.slog-count { font-family: var(--mono); font-size: 10.5px; color: var(--text3); }
+.slog-head .btn { margin-left: auto; }
+.slog-truncated { font-size: 11px; color: var(--yellow); background: var(--bg-yellow); border: 1px solid rgba(149,100,0,.25); border-radius: var(--r-sm); padding: 6px 9px; }
+.slog-list { display: flex; flex-direction: column; gap: 2px; }
+.slog-row {
+  display: flex; align-items: flex-start; gap: 7px; flex-wrap: wrap;
+  padding: 4px 6px; border-left: 2px solid transparent; border-radius: 6px;
+  font-size: 11.5px; line-height: 1.5; color: var(--text2);
+}
+.slog-row:hover { background: var(--bg-gray); }
+.slog-row.started { border-left-color: var(--blue); }
+.slog-row.completed { border-left-color: var(--green); }
+.slog-row.cancelled { border-left-color: var(--yellow); }
+.slog-row.failed { border-left-color: var(--red); }
+.slog-seq, .slog-time, .slog-turn { font-family: var(--mono); font-size: 9.5px; color: var(--text3); flex-shrink: 0; margin-top: 1px; }
+.slog-seq { width: 28px; text-align: right; }
+.slog-time { width: 54px; }
+.slog-turn { width: 48px; }
+.slog-kind { font-family: var(--mono); font-size: 10px; font-weight: 600; width: 66px; flex-shrink: 0; margin-top: 1px; }
+.slog-kind.started { color: var(--blue); }
+.slog-kind.completed { color: var(--green); }
+.slog-kind.cancelled { color: var(--yellow); }
+.slog-kind.failed { color: var(--red); }
+.slog-msg { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; }
+.slog-badges { display: inline-flex; gap: 4px; margin-right: 5px; vertical-align: 1px; }
+.slog-error { margin-bottom: 0; }
+.slog-failure { margin: 8px 16px 0; }
+.slog-failure-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.slog-failure-head span { font-family: var(--mono); font-size: 10.5px; }
+.slog-failure-msg { margin-top: 3px; }
+.slog-failure-note { margin-top: 3px; font-size: 10.5px; opacity: .8; }
 
 /* Plan content inside approvals (plan details) */
 .appr-plan { margin-top: var(--sp-2); }
@@ -1288,7 +1334,7 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
 .suspend-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text2); }
 
 /* ---------- Beautiful UI primitives port (approval card / collapsible thinking / knowledge chunk cards) ----------
- * Source: beautifului.dev (MIT © Shane Levine) —— rewritten on Helmsman's 25 semantic tokens:
+ * Source: beautifului.dev (MIT © Shane Levine) —— rewritten on Deepkode's 25 semantic tokens:
  * no Tailwind, no new dependencies; radius/spacing/font sizes all use the existing scales (--r-* / --sp-* / --fs-*),
  * semantic colors only express status (bg-blue/bg-green/bg-yellow/bg-red). */
 
@@ -1794,7 +1840,8 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
   transition: border-color .12s, background .12s;
 }
 .pbar-chip:hover, .pbar-chip.open { border-color: var(--blue); background: var(--bg-blue); color: var(--blue); }
-.pbar-chip-model { font-family: var(--mono); white-space: nowrap; }
+.pbar-chip-model { font-family: var(--mono); white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.pbar-chip-saving { font-size: 10px; color: var(--text3); }
 .pbar-chip-chev { opacity: .55; }
 /* Dropdown menu */
 .pbar-dropdown {
@@ -1802,6 +1849,7 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-md);
   box-shadow: var(--shadow-float); padding: 4px; display: flex; flex-direction: column;
 }
+.pbar-dropdown.model { left: auto; right: 0; min-width: 230px; max-width: 340px; }
 .pbar-dd-item {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   padding: 6px 10px; border: none; border-radius: var(--r-sm); background: transparent;
@@ -1809,7 +1857,27 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
 }
 .pbar-dd-item:hover { background: var(--bg-gray); color: var(--text); }
 .pbar-dd-item.cur { color: var(--blue); font-weight: 500; }
+.pbar-dd-item:disabled { opacity: .55; cursor: not-allowed; }
+.pbar-dd-item:disabled:hover { background: transparent; color: var(--text2); }
+.pbar-dd-main { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.pbar-dd-model { font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pbar-dd-provider { font-family: var(--mono); font-size: 10px; color: var(--text3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pbar-dd-check { font-size: 11px; }
+.pbar-empty.err { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--red); }
+.pbar-linkbtn {
+  border: none; background: transparent; padding: 0; color: var(--blue);
+  font-family: var(--font); font-size: 11px; text-decoration: underline; cursor: pointer; flex-shrink: 0;
+}
+.pbar-model-error {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 0 10px 8px; padding: 6px 10px; border-radius: var(--r-sm);
+  background: var(--bg-red); color: var(--red); font-size: 11.5px; line-height: 1.45;
+}
+.pbar-model-retry {
+  border: 1px solid currentColor; background: transparent; color: inherit; border-radius: var(--r-sm);
+  padding: 2px 8px; font-family: var(--font); font-size: 11px; cursor: pointer; flex-shrink: 0;
+}
+.pbar-model-retry:hover { background: var(--surface); }
 .pbar-dd-note {
   margin-top: 4px; padding: 6px 10px; border-top: 1px solid var(--line);
   font-size: 10.5px; color: var(--text3); line-height: 1.5;
@@ -2156,3 +2224,8 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
 
 .m-page { display: flex; align-items: center; gap: 10px; padding: 4px 0; }
 .m-page-info { font-size: var(--fs-xs); color: var(--text3); font-family: var(--mono); }
+
+/* Login screen (AuthGate) */
+.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; background-color: var(--canvas); }
+.login-card { width: 320px; padding: var(--sp-5, 24px); border: 1px solid var(--text3); border-radius: var(--r-md, 8px); background: var(--bg-gray); }
+.login-card h3 { margin: 0 0 16px; color: var(--ink); }

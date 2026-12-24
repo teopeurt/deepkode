@@ -47,7 +47,7 @@ export function Sidebar() {
     <aside id="sidebar">
       <div className="side-brand">
         <div className="app-badge"><BrandMark size={24} /></div>
-        <b>Helmsman</b>
+        <b>Deepkode</b>
       </div>
       <div className="side-filter">
         <Icon name="search" size="sm" />
@@ -84,8 +84,9 @@ export function Sidebar() {
               style={{ ['--i' as string]: k }}
               onMouseEnter={() => glideTo(itemRefs.current[k])}
               onClick={() => {
-                useUi.getState().setRoute({ pid: p.id, view: 'projhome', openId: null, tab: 'comments', sessionId: null });
-                writeHash(p.id, 'projhome', null, 'comments');
+                // Selecting a project opens the primary Workflow view.
+                useUi.getState().setRoute({ pid: p.id, view: 'workflow', openId: null, tab: 'comments', sessionId: null });
+                writeHash(p.id, 'workflow', null, 'comments');
               }}
             >
               <span className="sdot" style={dotColor ? { background: dotColor } : undefined} />
