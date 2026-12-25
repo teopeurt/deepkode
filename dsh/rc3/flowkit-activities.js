@@ -261,14 +261,18 @@ export function createFlowkitActivities({
     })
   }
 
-  const workflowPrompt = ({ purpose, subject, project, lines }) => [
+  const workflowPrompt = ({ purpose, subject, project, lines, allowTools = false }) => [
     'You are one step of a Deepkode engineering workflow run.',
     `TASK TYPE: ${purpose}`,
     subject?.title ? `Card title: ${subject.title}` : null,
     subject?.description ? `Card description: ${subject.description}` : null,
     project?.name ? `Project: ${project.name}` : null,
     ...lines,
-    'Do not call tools. Respond with a single JSON object and nothing else.',
+    // Only branch_task may use tools (edits are its job); every other step is
+    // text-only and must not call tools.
+    allowTools
+      ? 'You may use the workspace tools to inspect and edit files inside the workspace; keep changes inside it.'
+      : 'Do not call tools. Respond with a single JSON object and nothing else.',
   ].filter((line) => typeof line === 'string' && line.length > 0).join('\n')
 
   const invalidJsonEnvelope = (step, text) => ({
@@ -323,10 +327,15 @@ export function createFlowkitActivities({
       project,
       lines: [
         `Workspace: ${subject.workspace ?? project?.path ?? '(unknown)'}`,
+        // assess is a pre-implementation gate and runs text-only (no tools); it must
+        // judge readiness from the request itself, not from workspace inspection or
+        // "is the work complete" (implementation only starts in the execute stage).
+        'This is a pre-implementation readiness gate: implementation has not started yet and the workspace has not been modified for this card.',
+        context?.facts?.triage?.summary ? `Triage summary: ${context.facts.triage.summary}` : null,
         `Assessment round ${round} of at most ${maxRounds}.`,
         priorFindings !== undefined ? `Findings from the previous round: ${JSON.stringify(priorFindings)}` : null,
-        'Inspect the current state of the workspace and decide the next step.',
-        'Return {"verdict":"proceed","findings":["..."]}: "proceed" when the work is complete, "revise" with concrete findings when it needs another pass, "block" when it cannot proceed.',
+        'Decide whether this request is ready to be planned and implemented.',
+        'Return {"verdict":"proceed","findings":["..."]}: "proceed" when the request is concrete enough to plan and implement (list any assumptions in findings), "revise" with concrete, answerable findings when scope or constraints need clarification first, "block" only when the request cannot or should not be implemented at all.',
       ],
     })
     let run
@@ -431,6 +440,7 @@ export function createFlowkitActivities({
       purpose: 'branch_task',
       subject,
       project,
+      allowTools: true,
       lines: [
         `Task ${taskId ?? '(unnamed)'} (agent ${input?.agent ?? 'coder'}).`,
         `Goal: ${goal}`,

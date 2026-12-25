@@ -321,6 +321,35 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
           throw localError('Confirm editing the original local directory before starting a file-capable workflow run', 'LOCAL_CONFIRMATION_REQUIRED')
         }
       }
+      // Standard mode mounts no preset/tool grants on workflow agents, so a
+      // branch task would have no file tools at all. Give it the same scoped
+      // workspace read/write tools as local mode, rooted at the project
+      // workspace it was handed, and record the file changes it makes.
+      let stdWorkspace = null
+      let stdAdapter = null
+      let stdRuns = null
+      let stdChanges = null
+      if (!localMode && !textOnly && typeof cwd === 'string' && cwd) {
+        const policy = createLocalWorkspacePolicy({
+          roots: [cwd],
+          protectedPaths: [
+            process.env.DSH_HOME, process.env.DEEPKODE_DB, process.env.DEEPKODE_SESSIONS_ROOT,
+            process.env.DEEPKODE_AUTH_FILE, process.env.DEEPKODE_PROVIDER_CONFIG, process.env.DEEPKODE_MODEL_FILE,
+          ].filter(Boolean),
+        })
+        stdWorkspace = policy.assertWorkspace(cwd)
+        stdAdapter = policy.openWorkspace(stdWorkspace)
+        stdChanges = []
+        stdRuns = {
+          assertWriter: () => {},
+          recordChange: (_sid, _workspace, relativePath, operation) => {
+            const change = { path: relativePath, kind: operation === 'created' ? 'created' : 'modified' }
+            const at = stdChanges.findIndex((c) => c.path === relativePath)
+            if (at >= 0) stdChanges[at] = { ...change, kind: stdChanges[at].kind }
+            else stdChanges.push(change)
+          },
+        }
+      }
       const turns = Math.max(1, Number(maxTurns) || 1)
       let localLease = null
       let leaseWatched = false
@@ -354,6 +383,8 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
               })
             } else if (localWorkspace) {
               mountLocalFileTools(agentCtx, ensureLocalAdapter(sid, localWorkspace), { sid, workspace: localWorkspace, runs: localRuns, agent: createdAgent })
+            } else if (stdWorkspace && stdAdapter) {
+              mountLocalFileTools(agentCtx, stdAdapter, { sid, workspace: stdWorkspace, runs: stdRuns, agent: createdAgent })
             }
           },
         })
@@ -379,11 +410,13 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
           sid,
           text,
           json: parseLooseJson(text),
-          changes: localWorkspace ? (localRuns.loadEvidence(sid)?.changes ?? []) : undefined,
+          changes: localWorkspace ? (localRuns.loadEvidence(sid)?.changes ?? []) : (stdChanges ?? undefined),
         }
       } catch (error) {
         if (localLease && !leaseWatched) localRuns.release(localWorkspace, sid, localLease)
         throw error
+      } finally {
+        try { stdAdapter?.close?.() } catch { /* ignore */ }
       }
     },
 
