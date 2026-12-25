@@ -346,7 +346,7 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
               if (visible.length > 0) {
                 throw Object.assign(new Error('workflow text-only step still has tools'), { code: 'WORKFLOW_AGENT_TOOLS' })
               }
-              const baseOrder = agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA')
+              const baseOrder = agentCtx.systemPrompt.getSectionOrder('DEPLOYMENT_PERSONA_PREFIX')
               agentCtx.systemPrompt.section({
                 name: 'workflow:text-only',
                 order: baseOrder + 10,
