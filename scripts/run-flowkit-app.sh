@@ -17,9 +17,10 @@ REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 MODE="tailnet"
 REBUILD=0
+STOP=0
 usage() {
   cat <<'EOF'
-Usage: scripts/run-flowkit-app.sh [--tailnet | --local] [--rebuild]
+Usage: scripts/run-flowkit-app.sh [--tailnet | --local] [--rebuild] [--stop]
 
 Starts:
   1. persistent PostgreSQL 16 container (deepkode-flowkit-pg) on 127.0.0.1:55432
@@ -32,6 +33,8 @@ Options:
               Uses DEEPKODE_LOCAL_MODE=0; local mode is loopback-only.
   --local     local directory mode, loopback only (not exposed on Tailscale).
   --rebuild   rebuild web/dist before starting.
+  --stop      stop the running stack (launcher, Inspector, sidecar), remove
+              stale sockets and pid files, then exit.
   -h, --help  show this help.
 
 Environment overrides:
@@ -54,6 +57,7 @@ while (($#)); do
     --tailnet) MODE="tailnet" ;;
     --local) MODE="local" ;;
     --rebuild) REBUILD=1 ;;
+    --stop) STOP=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -77,6 +81,45 @@ FLOWKIT_INSPECTOR_PORT="${FLOWKIT_INSPECTOR_PORT:-4040}"
 FLOWKIT_INSPECTOR_NAMESPACE="${FLOWKIT_INSPECTOR_NAMESPACE:-deepkode}"
 FLOWKIT_TAILSCALE_HTTPS_PORT="${FLOWKIT_TAILSCALE_HTTPS_PORT:-8443}"
 
+# ---------- --stop: clean shutdown of a running stack --------------------------
+
+if [[ "$STOP" == "1" ]]; then
+  for pair in "launcher:$FLOWKIT_RUNTIME_DIR/launcher.pid" \
+              "Inspector:$FLOWKIT_RUNTIME_DIR/inspector.pid" \
+              "sidecar:$FLOWKIT_RUNTIME_DIR/flowkit-sidecar.pid"; do
+    name="${pair%%:*}"; pid_file="${pair#*:}"
+    [[ -f "$pid_file" ]] || continue
+    pid="$(cat "$pid_file" 2>/dev/null || true)"
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 0.2; done
+      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+      echo "[flowkit] stopped $name (pid $pid)"
+    fi
+    rm -f "$pid_file"
+  done
+  # Fallback for a launcher started before launcher.pid existed: the process
+  # listening on DEEPKODE_PORT, only when its command line is this launcher.
+  listener_pid="$(ss -ltnp 2>/dev/null | awk -v p=":${DEEPKODE_PORT}" '$4 ~ p"$" {print $NF}' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)"
+  if [[ -n "${listener_pid:-}" ]] && kill -0 "$listener_pid" 2>/dev/null && \
+     tr '\0' ' ' < "/proc/$listener_pid/cmdline" 2>/dev/null | grep -q 'dsh/launcher.mjs'; then
+    parent_pid="$(ps -o ppid= -p "$listener_pid" 2>/dev/null | tr -d ' ')"
+    if [[ -n "$parent_pid" ]] && tr '\0' ' ' < "/proc/$parent_pid/cmdline" 2>/dev/null | grep -q 'run-flowkit-app.sh'; then
+      kill -TERM -- "-$parent_pid" 2>/dev/null || kill -TERM "$parent_pid" 2>/dev/null || true
+      for _ in $(seq 1 30); do kill -0 "$parent_pid" 2>/dev/null || break; sleep 0.2; done
+      kill -KILL -- "-$parent_pid" 2>/dev/null || kill -KILL "$parent_pid" 2>/dev/null || true
+      echo "[flowkit] stopped launcher script (pid $parent_pid)"
+    fi
+    kill -TERM "$listener_pid" 2>/dev/null || true
+    for _ in $(seq 1 30); do kill -0 "$listener_pid" 2>/dev/null || break; sleep 0.2; done
+    kill -KILL "$listener_pid" 2>/dev/null || true
+    echo "[flowkit] stopped Deepkode launcher on port ${DEEPKODE_PORT} (pid $listener_pid)"
+  fi
+  rm -f "$FLOWKIT_RUNTIME_DIR/flowkit.sock" "$FLOWKIT_RUNTIME_DIR/activity.sock"
+  echo "[flowkit] stop complete"
+  exit 0
+fi
+
 if [[ "$MODE" == "tailnet" && "${DEEPKODE_LOCAL_MODE:-0}" == "1" ]]; then
   echo "Refusing --tailnet with DEEPKODE_LOCAL_MODE=1: local directory mode is loopback-only and rejects proxied/non-loopback requests." >&2
   echo "Use --local for local mode on 127.0.0.1, or unset DEEPKODE_LOCAL_MODE for tailnet/global mode." >&2
@@ -97,7 +140,7 @@ done
 # silently kill an unrelated engine from another checkout.
 if ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)${DEEPKODE_PORT}$"; then
   echo "Port ${DEEPKODE_PORT} is already in use by another process." >&2
-  echo "Stop it first or run with DEEPKODE_PORT=3082 (and update Tailscale Serve if needed)." >&2
+  echo "Stop it first (./scripts/run-flowkit-app.sh --stop if it is this launcher) or run with DEEPKODE_PORT=3082 (and update Tailscale Serve if needed)." >&2
   exit 1
 fi
 
@@ -237,10 +280,12 @@ INSPECTOR_LOG="$FLOWKIT_RUNTIME_DIR/inspector.log"
 INSPECTOR_PID_FILE="$FLOWKIT_RUNTIME_DIR/inspector.pid"
 INSPECTOR_TOKEN_FILE="$FLOWKIT_RUNTIME_DIR/inspector.token"
 INSPECTOR_READER_PW_FILE="$FLOWKIT_RUNTIME_DIR/inspector-reader.pw"
+LAUNCHER_PID_FILE="$FLOWKIT_RUNTIME_DIR/launcher.pid"
 
 cleanup() {
   local status=$?
-  trap - EXIT INT TERM
+  trap - EXIT
+  trap '' INT TERM
   local pid
   for pid in "$LAUNCHER_PID" "$INSPECTOR_PID" "$SIDECAR_PID"; do
     [[ -n "$pid" ]] || continue
@@ -253,15 +298,16 @@ cleanup() {
       kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
   done
-  rm -f "$SIDECAR_PID_FILE" "$INSPECTOR_PID_FILE"
+  rm -f "$SIDECAR_PID_FILE" "$INSPECTOR_PID_FILE" "$LAUNCHER_PID_FILE"
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+echo "$$" > "$LAUNCHER_PID_FILE"
 
 if [[ -f "$SIDECAR_PID_FILE" ]] && kill -0 "$(cat "$SIDECAR_PID_FILE" 2>/dev/null || true)" 2>/dev/null; then
-  echo "FlowKit sidecar already running (pid $(cat "$SIDECAR_PID_FILE")); stop it first." >&2
+  echo "FlowKit sidecar already running (pid $(cat "$SIDECAR_PID_FILE")); run './scripts/run-flowkit-app.sh --stop' first." >&2
   exit 1
 fi
 # stale Unix sockets are safe to remove only when no sidecar is alive
@@ -298,11 +344,11 @@ echo "[flowkit] sidecar ready: $FLOWKIT_SERVICE_SOCKET"
 
 if [[ "$FLOWKIT_INSPECTOR_ENABLED" == "1" ]]; then
   if [[ -f "$INSPECTOR_PID_FILE" ]] && kill -0 "$(cat "$INSPECTOR_PID_FILE" 2>/dev/null || true)" 2>/dev/null; then
-    echo "FlowKit Inspector already running (pid $(cat "$INSPECTOR_PID_FILE")); stop it first." >&2
+    echo "FlowKit Inspector already running (pid $(cat "$INSPECTOR_PID_FILE")); run './scripts/run-flowkit-app.sh --stop' first." >&2
     exit 1
   fi
   if ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)${FLOWKIT_INSPECTOR_PORT}$"; then
-    echo "Inspector port ${FLOWKIT_INSPECTOR_PORT} is already in use; set FLOWKIT_INSPECTOR_PORT." >&2
+    echo "Inspector port ${FLOWKIT_INSPECTOR_PORT} is already in use; run './scripts/run-flowkit-app.sh --stop' or set FLOWKIT_INSPECTOR_PORT." >&2
     exit 1
   fi
 
