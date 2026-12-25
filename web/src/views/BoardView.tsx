@@ -13,7 +13,7 @@ import {
 import { LoadingState } from '../components/LoadingState';
 import { StatusPill } from '../components/StatusPill';
 // @ts-expect-error pure board module ships no type declarations (allowJs is off by design)
-import { boardColumns } from './workflowBoard.mjs';
+import { boardColumns, workflowPill } from './workflowBoard.mjs';
 
 interface BoardColumn {
   id: string;
@@ -162,11 +162,17 @@ export function BoardView({ pid }: { pid: string }) {
               {col.cards.length === 0 && <div className="kempty">Empty</div>}
               {col.cards.map((c, k) => {
                 const st = cardStatus(c);
-                const locked = st === 'Running' || st === 'Waiting';
+                const wf = c.workflow ?? null;
+                // Workflow cards show the linked run's status (Completed/Failed/Running/Waiting),
+                // never the card's own task-execution status: the card can be task-Done while
+                // its run failed at triage.
+                const pill: { status: typeof st | 'Waiting'; label?: string } = wf
+                  ? workflowPill(wf.status)
+                  : { status: st };
+                const locked = pill.status === 'Running' || pill.status === 'Waiting';
                 const exec = latestExecution(c);
                 const unmet = cardUnmet(c, cards);
                 const lastAct = exec && exec.activities.length ? exec.activities[exec.activities.length - 1] : null;
-                const wf = c.workflow ?? null;
                 const execCount = c.execution_count ?? Object.keys(c.executions).length;
                 let act: React.ReactNode = null;
                 if (wf) {
@@ -187,7 +193,7 @@ export function BoardView({ pid }: { pid: string }) {
                 return (
                   <div
                     key={c.id}
-                    className={'kcard st-' + st + (locked ? ' locked' : '')}
+                    className={'kcard st-' + pill.status + (locked ? ' locked' : '')}
                     style={{ ['--i' as string]: k }}
                     onClick={() => openDetail(c.id)}
                   >
@@ -197,7 +203,7 @@ export function BoardView({ pid }: { pid: string }) {
                       {locked ? <span className="lock-tag">🔒 locked</span> : null}
                     </div>
                     <div className="ksum">
-                      <StatusPill status={st} />
+                      <StatusPill status={pill.status} label={pill.label} />
                     </div>
                     {wf ? (
                       <div className="ksum">

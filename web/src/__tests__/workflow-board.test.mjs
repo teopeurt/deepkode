@@ -2,7 +2,7 @@
 // Run: cd deepkode-flowkit/web && mise exec -- node --test src/__tests__/workflow-board.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boardColumns } from '../views/workflowBoard.mjs';
+import { boardColumns, workflowPill } from '../views/workflowBoard.mjs';
 
 const definition = (stageIds) => ({ stages: Object.fromEntries(stageIds.map((id) => [id, {}])) });
 const card = (id, extra = {}) => ({ id, title: id, executions: {}, ...extra });
@@ -92,4 +92,22 @@ test('cards may be passed as a dictionary keyed by id', () => {
     a: card('a', { workflow: wf('triage') }),
   });
   assert.deepEqual(column(cols, 'triage').cards.map((c) => c.id), ['b', 'a']);
+});
+
+test('workflow cards show the run status pill, not the card task status', () => {
+  assert.deepEqual(workflowPill('Completed'), { status: 'Done', label: 'Completed' });
+  assert.deepEqual(workflowPill('Failed'), { status: 'Failed', label: 'Failed' });
+  assert.deepEqual(workflowPill('Running'), { status: 'Running', label: 'Running' });
+  assert.deepEqual(workflowPill('Waiting'), { status: 'Waiting', label: 'Waiting' });
+  assert.deepEqual(workflowPill('Cancelled'), { status: 'Cancelled', label: 'Cancelled' });
+});
+
+test('workflowPill tolerates case, whitespace and unknown states', () => {
+  assert.deepEqual(workflowPill(' completed '), { status: 'Done', label: 'Completed' });
+  assert.deepEqual(workflowPill('FAILED'), { status: 'Failed', label: 'Failed' });
+  assert.deepEqual(workflowPill('pending'), { status: 'Waiting', label: 'Waiting' });
+  assert.deepEqual(workflowPill('paused'), { status: 'Waiting', label: 'Waiting' });
+  assert.deepEqual(workflowPill(''), { status: 'Waiting', label: 'Waiting' });
+  assert.deepEqual(workflowPill(null), { status: 'Waiting', label: 'Waiting' });
+  assert.deepEqual(workflowPill('SomethingElse'), { status: 'Waiting', label: 'SomethingElse' });
 });
