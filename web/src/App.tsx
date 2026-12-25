@@ -15,6 +15,7 @@ import { ProjectHomeView } from './views/ProjectHomeView';
 import { SessionView } from './views/SessionView';
 import { SessionsView } from './views/SessionsView';
 import { WorkflowView } from './views/WorkflowView';
+import { BoardView } from './views/BoardView';
 import { KnowledgeBaseView } from './views/KnowledgeBaseView';
 import { FilesView } from './views/FilesView';
 import { TaskDetailDrawer } from './views/TaskDetailDrawer';
@@ -30,9 +31,10 @@ import { SessionDetailView } from './views/SessionDetailView';
 
 const VIEW_ITEMS: { id: ViewId; label: string; icon: IconName }[] = [
   { id: 'projhome', label: 'Home', icon: 'home' },
-  // The Workflow canvas (React Flow) is the primary project view: the Board tab
-  // is removed from navigation and the old cards-dependency Graph tab is replaced.
+  // The Workflow canvas (React Flow) is the primary project view; the Board tab
+  // renders the cards board aligned to the workflow definition stages.
   { id: 'workflow', label: 'Workflow', icon: 'graph' },
+  { id: 'board', label: 'Board', icon: 'board' },
   { id: 'chat', label: 'Chat', icon: 'chat' },
   { id: 'sessions', label: 'History', icon: 'chat' },
   { id: 'kb', label: 'Knowledge', icon: 'kb' },
@@ -44,8 +46,8 @@ const VIEW_ITEMS: { id: ViewId; label: string; icon: IconName }[] = [
   { id: 'approvals', label: 'Approvals', icon: 'lock' },
 ];
 
-/** Legacy hash views keep working by mapping onto the Workflow view. */
-const LEGACY_VIEW: Record<string, ViewId> = { graph: 'workflow', kanban: 'workflow' };
+/** Legacy hash views keep working by mapping onto the Workflow/Board views. */
+const LEGACY_VIEW: Record<string, ViewId> = { graph: 'workflow', kanban: 'board' };
 
 /** Parse the hash (#pid=&view=&open=&tab= + theme, compatible with the prototype) */
 function parseHash() {
@@ -205,7 +207,8 @@ export default function App() {
               {!sessionId && pid && view === 'projhome' ? <ProjectHomeView pid={pid} /> : null}
               {!sessionId && pid && view === 'chat' ? <SessionView pid={pid} /> : null}
               {!sessionId && pid && view === 'sessions' ? <SessionsView pid={pid} /> : null}
-              {!sessionId && pid && (view === 'workflow' || view === 'graph' || view === 'kanban') ? <WorkflowView pid={pid} /> : null}
+              {!sessionId && pid && (view === 'workflow' || view === 'graph') ? <WorkflowView pid={pid} /> : null}
+              {!sessionId && pid && view === 'board' ? <BoardView pid={pid} /> : null}
               {!sessionId && pid && view === 'kb' ? <KnowledgeBaseView pid={pid} /> : null}
               {pid && view === 'files' ? <FilesView pid={pid} /> : null}
               {pid && view === 'metrics' ? <MetricsView pid={pid} /> : null}
