@@ -293,6 +293,25 @@ test('assess_code returns round facts and escalates revise to block at the round
   }
 })
 
+test('assess_code prompt is a pre-implementation gate, not a workspace inspection', async () => {
+  const h = makeHarness({ behaviors: scriptedBehaviors({ assess: [{ verdict: 'proceed', findings: [] }] }) })
+  try {
+    const res = await h.activities['kernel.system_step']({
+      context: h.context({ facts: { triage: { route: 'proceed', summary: 'feasible request' } } }),
+      input: { ref: 'assess_code', entry_epoch: 0 },
+    })
+    assert.equal(res.ok, true)
+    const prompt = h.created[0].prompts[0]
+    assert.match(prompt, /pre-implementation readiness gate/)
+    assert.match(prompt, /implementation has not started/i)
+    assert.match(prompt, /Triage summary: feasible request/)
+    assert.ok(!prompt.includes('Inspect the current state of the workspace'), 'assess must not ask a text-only step to inspect the workspace')
+    assert.ok(!prompt.includes('when the work is complete'), 'assess must not require completion before the execute stage ran')
+  } finally {
+    h.cleanup()
+  }
+})
+
 test('assess_code invalid JSON is non-retryable and the same-epoch retry replays instead of a new session', async () => {
   const h = makeHarness({ behaviors: scriptedBehaviors({ assess: ['not json {'] }) })
   try {
@@ -387,6 +406,41 @@ test('branch_task in local mode writes through the scoped workspace tools only a
     assert.ok(row)
     assert.match(row.state_json, /"session_id":"task-/)
     assert.match(row.state_json, /"summary":"fixed"/)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('only branch_task is told it may call tools; text-only steps are told not to', async () => {
+  const h = makeHarness({ behaviors: scriptedBehaviors({}) })
+  try {
+    const triage = await h.activities['kernel.system_step']({ context: h.context(), input: { ref: 'triage' } })
+    assert.equal(triage.ok, true)
+    assert.match(h.created[0].prompts[0], /Do not call tools\./)
+    const branch = await h.activities['kernel.branch_task']({
+      context: h.context(),
+      input: { taskId: 't1', agent: 'coder', entryEpoch: 0, stepIndex: 1, input: { goal: 'write hello.txt' } },
+    })
+    assert.equal(branch.ok, true)
+    const prompt = h.created[1].prompts[0]
+    assert.match(prompt, /You may use the workspace tools/)
+    assert.ok(!prompt.includes('Do not call tools'), 'branch_task must be allowed to use workspace tools')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('branch_task in standard mode mounts scoped workspace tools and records file changes', async () => {
+  const h = makeHarness({ behaviors: scriptedBehaviors({}) })
+  try {
+    const result = await h.activities['kernel.branch_task']({
+      context: h.context(),
+      input: { taskId: 't1', agent: 'coder', entryEpoch: 0, stepIndex: 0, input: { goal: 'write notes' } },
+    })
+    assert.equal(result.ok, true)
+    assert.deepEqual(h.created[0].tools.registered.map((t) => t.name).sort(), ['read_workspace_text', 'write_workspace_text'])
+    assert.equal(readFileSync(join(h.workspace, 'notes.txt'), 'utf8'), 'after\n')
+    assert.deepEqual(result.output.evidence, ['tests passed', 'created notes.txt'])
   } finally {
     h.cleanup()
   }
