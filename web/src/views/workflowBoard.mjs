@@ -50,3 +50,19 @@ export function boardColumns(definition, cards) {
   columns.push({ id: NO_WORKFLOW_ID, label: NO_WORKFLOW_LABEL, cards: noWorkflowCards });
   return columns;
 }
+
+// Workflow run status → board pill (PillStatus vocabulary + label). Workflow cards
+// show the run's status, never the card's own task-execution status: a card can be
+// "Done" at the task level while its workflow run is Failed at triage.
+export function workflowPill(status) {
+  const raw = typeof status === 'string' ? status.trim() : '';
+  const s = raw.toLowerCase();
+  if (s === 'completed' || s === 'complete' || s === 'done') return { status: 'Done', label: 'Completed' };
+  if (s === 'failed' || s === 'failure' || s === 'error') return { status: 'Failed', label: 'Failed' };
+  if (s === 'running' || s === 'in_progress' || s === 'active') return { status: 'Running', label: 'Running' };
+  if (s === 'cancelled' || s === 'canceled') return { status: 'Cancelled', label: 'Cancelled' };
+  if (s === 'waiting' || s === 'awaiting' || s === 'pending' || s === 'blocked' || s === 'paused') {
+    return { status: 'Waiting', label: 'Waiting' };
+  }
+  return { status: 'Waiting', label: raw || 'Waiting' };
+}
