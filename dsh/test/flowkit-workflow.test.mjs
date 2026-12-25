@@ -432,6 +432,25 @@ test('resumeActiveWorkflows restarts drivers for nonterminal rows and marks exec
 
 // ---------- HTTP routes (enabled path) ----------
 
+test('title-only workflow start is rejected: a requirement description is required', async () => {
+  const client = fakeClient();
+  const fixture = makeService({ client });
+  try {
+    const routes = bootApi({ board: fixture.board, storage: fixture.storage, tasks: fixture.tasks, flowkit: fixture.service });
+    const res = await callRoute(routes, 'POST', '/api/projects/p-1/workflows', { title: 'current working directoy' });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.code, 'FLOWKIT_INVALID_REQUEST');
+    assert.match(res.body.error, /requirement description/);
+    assert.equal(Object.keys(fixture.board.projection.projects['p-1'].cards).length, 0);
+    assert.equal(fixture.storage.listWorkflowRuns().length, 0);
+    assert.equal(client.calls.startKernel.length, 0);
+    const blank = await callRoute(routes, 'POST', '/api/projects/p-1/workflows', { title: 'X', description: '   ' });
+    assert.equal(blank.status, 400);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test('workflow HTTP routes: 202 start, GET detail, cancel, and typed 404', async () => {
   const client = fakeClient({
     status: [

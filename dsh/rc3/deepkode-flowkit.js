@@ -389,6 +389,15 @@ export function createFlowkitService({
     assertAvailable()
     const pid = project?.id
     if (!pid) throw flowkitError('a registered project is required to start a workflow', 'FLOWKIT_INVALID_REQUEST')
+    // A new workflow card must carry the requirement itself: triage rejects
+    // title-only cards (no description, expected behaviour or acceptance
+    // criteria) straight to the terminal failed stage.
+    if (!cardId && (typeof description !== 'string' || description.trim().length === 0)) {
+      throw flowkitError(
+        'a workflow card requires a requirement description (what should change, expected behaviour, acceptance criteria) — triage rejects a title-only card',
+        'FLOWKIT_INVALID_REQUEST',
+      )
+    }
     if (cfg.localMode) {
       if (confirmLocal !== true) {
         throw flowkitError('Confirm editing the original local directory before starting a workflow card', 'LOCAL_CONFIRMATION_REQUIRED')
