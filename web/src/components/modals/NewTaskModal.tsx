@@ -9,6 +9,8 @@ import { useUi } from '../../store/ui';
 import { useProjection, cardStatus, latestExecution, isPeakHour } from '../../store/projection';
 import { listProfiles, MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL, startWorkflow, type Profile } from '../../api/client';
 import { StatusPill } from '../StatusPill';
+// @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
+import { WORKFLOW_REQUIREMENT_FIELDS, WORKFLOW_CONSTRAINTS_FIELD, missingWorkflowRequirement, composeWorkflowDescription } from './workflowRequirement.mjs';
 
 const KINDS: { value: string; label: string }[] = [
   { value: 'requirement', label: 'Requirement' },
@@ -38,6 +40,15 @@ export function NewTaskModal() {
   const [presetId, setPresetId] = useState('');
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [description, setDescription] = useState('');
+  const [wfWhat, setWfWhat] = useState('');
+  const [wfExpected, setWfExpected] = useState('');
+  const [wfCriteria, setWfCriteria] = useState('');
+  const [wfConstraints, setWfConstraints] = useState('');
+  const wfValues: Record<string, string> = { what: wfWhat, expected: wfExpected, criteria: wfCriteria, constraints: wfConstraints };
+  const wfSetters: Record<string, (v: string) => void> = { what: setWfWhat, expected: setWfExpected, criteria: setWfCriteria, constraints: setWfConstraints };
+  const wfMissing: string[] = engine === 'flowkit'
+    ? missingWorkflowRequirement({ what: wfWhat, expected: wfExpected, criteria: wfCriteria })
+    : [];
   const [milestone, setMilestone] = useState('');
   const [note, setNote] = useState('');
   const [depIds, setDepIds] = useState<string[]>([]);
@@ -86,20 +97,27 @@ export function NewTaskModal() {
     setDepIds([]);
     setCalibrate(false);
     setBudget('');
+    setWfWhat('');
+    setWfExpected('');
+    setWfCriteria('');
+    setWfConstraints('');
     setSubmitError('');
   };
 
   const submit = async () => {
     if (!pid || !title.trim() || busy || (localMode && !confirmLocal)) return;
-    if (engine === 'flowkit' && !description.trim()) {
-      setSubmitError('A FlowKit workflow needs a requirement description — triage rejects a title-only card.');
+    if (engine === 'flowkit' && wfMissing.length > 0) {
+      setSubmitError(`A FlowKit workflow needs these required fields: ${wfMissing.join(', ')}`);
       return;
     }
     setBusy(true);
     // Notes are merged into the description (first context; card = asset, description = requirement description)
-    const desc = note.trim() ? (description.trim() ? `${description.trim()}
+    const baseDescription = engine === 'flowkit'
+      ? composeWorkflowDescription({ what: wfWhat, expected: wfExpected, criteria: wfCriteria, constraints: wfConstraints })
+      : description.trim();
+    const desc = note.trim() ? (baseDescription ? `${baseDescription}
 
-Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
+Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : baseDescription;
     if (engine === 'flowkit') {
       // FlowKit branch (plan Task 7): only after the existing local-mode confirmation rule.
       // The draft is preserved on failure and the server error is shown inline.
@@ -144,6 +162,10 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
       setDepIds([]);
       setCalibrate(false);
       setBudget('');
+      setWfWhat('');
+      setWfExpected('');
+      setWfCriteria('');
+      setWfConstraints('');
     } else {
       toast('Creation failed, see the error banner');
     }
@@ -257,22 +279,45 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
         ) : null}
       </div>
       </>) : null}
-      <div className="field">
-        <label>{engine === 'flowkit' ? 'Requirement description (required for workflows)' : 'Requirement description'}</label>
-        <textarea
-          rows={3}
-          value={description}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder={engine === 'flowkit'
-            ? 'Required: what should change, expected behaviour, acceptance criteria / constraints — triage sends a title-only card straight to failed'
-            : 'Optional: acceptance criteria / constraints / context (check calibration below to have the AI propose acceptance criteria)'}
-        />
-        {engine === 'flowkit' && !description.trim() ? (
-          <div className="ph-hint2" style={{ marginTop: 4, color: 'var(--yellow)' }}>
-            ⚠ A FlowKit workflow needs a requirement description: triage rejects a title-only card (no description, expected behaviour or acceptance criteria).
+      {engine === 'flowkit' ? (
+        <>
+          {WORKFLOW_REQUIREMENT_FIELDS.map((field: { key: string; label: string; placeholder: string }) => (
+            <div className="field" key={field.key}>
+              <label>{field.label} (required)</label>
+              <textarea
+                rows={2}
+                value={wfValues[field.key] ?? ''}
+                onChange={(e) => wfSetters[field.key]?.(e.target.value)}
+                placeholder={field.placeholder}
+              />
+            </div>
+          ))}
+          <div className="field">
+            <label>{WORKFLOW_CONSTRAINTS_FIELD.label}</label>
+            <textarea
+              rows={2}
+              value={wfConstraints}
+              onChange={(e) => setWfConstraints(e.target.value)}
+              placeholder={WORKFLOW_CONSTRAINTS_FIELD.placeholder}
+            />
           </div>
-        ) : null}
-      </div>
+          {wfMissing.length > 0 ? (
+            <div className="ph-hint2" style={{ marginTop: 4, color: 'var(--yellow)' }}>
+              ⚠ Required for a FlowKit workflow: {wfMissing.join(', ')} — triage rejects a card without a concrete requirement.
+            </div>
+          ) : null}
+        </>
+      ) : (
+        <div className="field">
+          <label>Requirement description</label>
+          <textarea
+            rows={3}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Optional: acceptance criteria / constraints / context (check calibration below to have the AI propose acceptance criteria)"
+          />
+        </div>
+      )}
       {!localMode && engine === 'dsh' ? <label className="calibrate-opt" style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, margin: '4px 0 10px', cursor: 'pointer' }}>
         <input type="checkbox" checked={calibrate} onChange={(e) => setCalibrate(e.target.checked)} />
         <span>Calibrate the requirement first (D1.7): the AI explores and proposes acceptance criteria → you confirm → written back automatically → then it runs</span>
@@ -315,7 +360,7 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : description.trim();
       ) : null}
       <div className="modal-actions">
         <Button variant="quiet" onClick={() => setOpen(false)}>Cancel</Button>
-        <Button variant="primary" disabled={!title.trim() || busy || (localMode && !confirmLocal) || (engine === 'flowkit' && !description.trim())} onClick={submit}>{engine === 'flowkit' ? 'Start workflow' : (localMode ? 'Confirm and run locally' : 'Create and run')}</Button>
+        <Button variant="primary" disabled={!title.trim() || busy || (localMode && !confirmLocal) || (engine === 'flowkit' && wfMissing.length > 0)} onClick={submit}>{engine === 'flowkit' ? 'Start workflow' : (localMode ? 'Confirm and run locally' : 'Create and run')}</Button>
       </div>
     </Modal>
   );
