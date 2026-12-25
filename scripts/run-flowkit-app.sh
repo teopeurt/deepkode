@@ -24,7 +24,8 @@ Usage: scripts/run-flowkit-app.sh [--tailnet | --local] [--rebuild]
 Starts:
   1. persistent PostgreSQL 16 container (deepkode-flowkit-pg) on 127.0.0.1:55432
   2. FlowKit Elixir executor sidecar (FlowkitExec.Service over Unix sockets)
-  3. Deepkode RC3 on 127.0.0.1:3081 with FlowKit enabled
+  3. optional FlowKit Inspector (Phoenix LiveView standalone host) on 127.0.0.1:4040
+  4. Deepkode RC3 on 127.0.0.1:3081 with FlowKit enabled
 
 Options:
   --tailnet   default: expose via Tailscale Serve HTTPS 8443 to the tailnet.
@@ -37,10 +38,13 @@ Environment overrides:
   DEEPKODE_PORT=3081                  local Deepkode HTTP port
   FLOWKIT_TAILSCALE_HTTPS_PORT=8443   Tailscale Serve HTTPS port
   FLOWKIT_TAILSCALE_HOST=<name>       tailnet hostname (default: tailscale status)
-  FLOWKIT_ELIXIR_DIR=/home/appadmin/workspace/flowkit-elixir-plan
+  FLOWKIT_ELIXIR_DIR=$HOME/workspace/flowkit-main (FlowKit checkout at main; falls back to flowkit-elixir-plan)
   FLOWKIT_PG_PORT=55432               PostgreSQL host port
   FLOWKIT_PG_NAME=deepkode-flowkit-pg PostgreSQL container name
   FLOWKIT_RUNTIME_DIR=$HOME/.deepkode-flowkit (sockets, token, sidecar log)
+  FLOWKIT_INSPECTOR_PORT=4040         standalone Inspector port (127.0.0.1)
+  FLOWKIT_INSPECTOR_ENABLED=1         set 0 to skip the Inspector
+  FLOWKIT_INSPECTOR_NAMESPACE=deepkode  namespace the Inspector is scoped to
   DEEPKODE_FS_ROOTS=$HOME/deepkode-workspaces (used only with --local)
 EOF
 }
@@ -57,11 +61,20 @@ while (($#)); do
 done
 
 DEEPKODE_PORT="${DEEPKODE_PORT:-3081}"
-FLOWKIT_ELIXIR_DIR="${FLOWKIT_ELIXIR_DIR:-/home/appadmin/workspace/flowkit-elixir-plan}"
+if [[ -z "${FLOWKIT_ELIXIR_DIR:-}" ]]; then
+  if [[ -d "$HOME/workspace/flowkit-main/apps/flowkit_exec" ]]; then
+    FLOWKIT_ELIXIR_DIR="$HOME/workspace/flowkit-main"
+  else
+    FLOWKIT_ELIXIR_DIR="/home/appadmin/workspace/flowkit-elixir-plan"
+  fi
+fi
 FLOWKIT_PG_NAME="${FLOWKIT_PG_NAME:-deepkode-flowkit-pg}"
 FLOWKIT_PG_PORT="${FLOWKIT_PG_PORT:-55432}"
 FLOWKIT_RUNTIME_DIR="${FLOWKIT_RUNTIME_DIR:-$HOME/.deepkode-flowkit}"
 FLOWKIT_SCHEMA="${FLOWKIT_SCHEMA:-flowkit_deepkode}"
+FLOWKIT_INSPECTOR_ENABLED="${FLOWKIT_INSPECTOR_ENABLED:-1}"
+FLOWKIT_INSPECTOR_PORT="${FLOWKIT_INSPECTOR_PORT:-4040}"
+FLOWKIT_INSPECTOR_NAMESPACE="${FLOWKIT_INSPECTOR_NAMESPACE:-deepkode}"
 FLOWKIT_TAILSCALE_HTTPS_PORT="${FLOWKIT_TAILSCALE_HTTPS_PORT:-8443}"
 
 if [[ "$MODE" == "tailnet" && "${DEEPKODE_LOCAL_MODE:-0}" == "1" ]]; then
@@ -70,11 +83,14 @@ if [[ "$MODE" == "tailnet" && "${DEEPKODE_LOCAL_MODE:-0}" == "1" ]]; then
   exit 2
 fi
 
-for cmd in docker mise openssl; do
+for cmd in docker mise openssl mix; do
   command -v "$cmd" >/dev/null 2>&1 || { echo "Required command not found: $cmd" >&2; exit 1; }
 done
 [[ -d "$FLOWKIT_ELIXIR_DIR/apps/flowkit_exec" ]] || {
   echo "FlowKit Elixir repo not found: $FLOWKIT_ELIXIR_DIR" >&2; exit 1;
+}
+[[ "$FLOWKIT_SCHEMA" =~ ^[a-z_][a-z0-9_]*$ ]] || {
+  echo "Invalid FLOWKIT_SCHEMA (identifier expected): $FLOWKIT_SCHEMA" >&2; exit 2;
 }
 
 # A running Deepkode already on this port must be stopped explicitly; do not
@@ -188,26 +204,56 @@ else
   TAILSCALE_URL=""
 fi
 
+# ---------- FlowKit Elixir deps / compile -------------------------------------
+
+INSPECTOR_PID=""
+LAUNCHER_PID=""
+echo "[flowkit] preparing FlowKit Elixir executor (mix deps.get + compile; first run can take a while)"
+( cd "$FLOWKIT_ELIXIR_DIR/apps/flowkit_exec" && mix deps.get && mix compile ) || {
+  echo "Failed to prepare apps/flowkit_exec in $FLOWKIT_ELIXIR_DIR" >&2
+  exit 1
+}
+
+FLOWKIT_INSPECTOR_APP_DIR="$FLOWKIT_ELIXIR_DIR/apps/flowkit_live"
+if [[ "$FLOWKIT_INSPECTOR_ENABLED" == "1" ]]; then
+  [[ -d "$FLOWKIT_INSPECTOR_APP_DIR" ]] || {
+    echo "FlowKit Inspector app not found at $FLOWKIT_INSPECTOR_APP_DIR." >&2
+    echo "Set FLOWKIT_ELIXIR_DIR to a FlowKit checkout at main (with apps/flowkit_live), or FLOWKIT_INSPECTOR_ENABLED=0." >&2
+    exit 1
+  }
+  echo "[flowkit] preparing FlowKit Inspector app (mix deps.get + prod compile; first run can take a while)"
+  ( cd "$FLOWKIT_INSPECTOR_APP_DIR" && mix deps.get && MIX_ENV=prod mix compile ) || {
+    echo "Failed to prepare apps/flowkit_live in $FLOWKIT_ELIXIR_DIR" >&2
+    exit 1
+  }
+fi
+
 # ---------- start FlowKit Elixir sidecar -------------------------------------
 
 SIDECAR_PID=""
 SIDECAR_LOG="$FLOWKIT_RUNTIME_DIR/flowkit-sidecar.log"
 SIDECAR_PID_FILE="$FLOWKIT_RUNTIME_DIR/flowkit-sidecar.pid"
+INSPECTOR_LOG="$FLOWKIT_RUNTIME_DIR/inspector.log"
+INSPECTOR_PID_FILE="$FLOWKIT_RUNTIME_DIR/inspector.pid"
+INSPECTOR_TOKEN_FILE="$FLOWKIT_RUNTIME_DIR/inspector.token"
+INSPECTOR_READER_PW_FILE="$FLOWKIT_RUNTIME_DIR/inspector-reader.pw"
 
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
-  if [[ -n "$SIDECAR_PID" ]]; then
-    if kill -0 -- "-$SIDECAR_PID" 2>/dev/null || kill -0 "$SIDECAR_PID" 2>/dev/null; then
-      kill -TERM -- "-$SIDECAR_PID" 2>/dev/null || kill -TERM "$SIDECAR_PID" 2>/dev/null || true
+  local pid
+  for pid in "$LAUNCHER_PID" "$INSPECTOR_PID" "$SIDECAR_PID"; do
+    [[ -n "$pid" ]] || continue
+    if kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null; then
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
       for _ in $(seq 1 25); do
-        kill -0 -- "-$SIDECAR_PID" 2>/dev/null || kill -0 "$SIDECAR_PID" 2>/dev/null || break
+        kill -0 -- "-$pid" 2>/dev/null || kill -0 "$pid" 2>/dev/null || break
         sleep 0.2
       done
-      kill -KILL -- "-$SIDECAR_PID" 2>/dev/null || kill -KILL "$SIDECAR_PID" 2>/dev/null || true
+      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
     fi
-  fi
-  rm -f "$SIDECAR_PID_FILE"
+  done
+  rm -f "$SIDECAR_PID_FILE" "$INSPECTOR_PID_FILE"
   exit "$status"
 }
 trap cleanup EXIT
@@ -248,6 +294,71 @@ if [[ ! -S "$FLOWKIT_SERVICE_SOCKET" ]]; then
 fi
 echo "[flowkit] sidecar ready: $FLOWKIT_SERVICE_SOCKET"
 
+# ---------- FlowKit Inspector (read-only standalone host) ---------------------
+
+if [[ "$FLOWKIT_INSPECTOR_ENABLED" == "1" ]]; then
+  if [[ -f "$INSPECTOR_PID_FILE" ]] && kill -0 "$(cat "$INSPECTOR_PID_FILE" 2>/dev/null || true)" 2>/dev/null; then
+    echo "FlowKit Inspector already running (pid $(cat "$INSPECTOR_PID_FILE")); stop it first." >&2
+    exit 1
+  fi
+  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)${FLOWKIT_INSPECTOR_PORT}$"; then
+    echo "Inspector port ${FLOWKIT_INSPECTOR_PORT} is already in use; set FLOWKIT_INSPECTOR_PORT." >&2
+    exit 1
+  fi
+
+  [[ -f "$INSPECTOR_TOKEN_FILE" ]] || (umask 077; openssl rand -hex 24 > "$INSPECTOR_TOKEN_FILE")
+  chmod 600 "$INSPECTOR_TOKEN_FILE"
+  [[ -f "$INSPECTOR_READER_PW_FILE" ]] || (umask 077; openssl rand -hex 24 > "$INSPECTOR_READER_PW_FILE")
+  chmod 600 "$INSPECTOR_READER_PW_FILE"
+
+  echo "[flowkit] installing read-only Inspector views (schema inspector_gate over $FLOWKIT_SCHEMA)"
+  ( cd "$REPO_ROOT" && INSPECTOR_READER_PASSWORD="$(cat "$INSPECTOR_READER_PW_FILE")" \
+      docker exec -i -e INSPECTOR_READER_PASSWORD "$FLOWKIT_PG_NAME" \
+        psql -U postgres -d postgres -v ON_ERROR_STOP=1 -v flowkit_schema="$FLOWKIT_SCHEMA" \
+        < scripts/flowkit-inspector-views.sql ) >"$FLOWKIT_RUNTIME_DIR/inspector-views.log" 2>&1 || {
+    echo "Failed to install Inspector views; see $FLOWKIT_RUNTIME_DIR/inspector-views.log" >&2
+    tail -20 "$FLOWKIT_RUNTIME_DIR/inspector-views.log" >&2 || true
+    exit 1
+  }
+
+  echo "[flowkit] starting FlowKit Inspector (log: $INSPECTOR_LOG)"
+  : > "$INSPECTOR_LOG"
+  export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 MIX_ENV=prod
+  export FLOWKIT_INSPECTOR_READER_HOST=127.0.0.1
+  export FLOWKIT_INSPECTOR_READER_PORT="$FLOWKIT_PG_PORT"
+  export FLOWKIT_INSPECTOR_READER_DATABASE=postgres
+  export FLOWKIT_INSPECTOR_READER_USERNAME=inspector_reader
+  export FLOWKIT_INSPECTOR_READER_PASSWORD="$(cat "$INSPECTOR_READER_PW_FILE")"
+  export FLOWKIT_INSPECTOR_TOKEN="$(cat "$INSPECTOR_TOKEN_FILE")"
+  export FLOWKIT_INSPECTOR_PORT="$FLOWKIT_INSPECTOR_PORT"
+  export FLOWKIT_INSPECTOR_BIND=127.0.0.1
+  export FLOWKIT_INSPECTOR_NAMESPACE="$FLOWKIT_INSPECTOR_NAMESPACE"
+  export FLOWKIT_INSPECTOR_FOLLOW=1
+  setsid bash -c '
+    set -e
+    cd "$1/apps/flowkit_live"
+    exec mix run --no-halt scripts/standalone.exs
+  ' _ "$FLOWKIT_ELIXIR_DIR" >"$INSPECTOR_LOG" 2>&1 &
+  INSPECTOR_PID=$!
+  echo "$INSPECTOR_PID" > "$INSPECTOR_PID_FILE"
+
+  for _ in $(seq 1 120); do
+    if ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)${FLOWKIT_INSPECTOR_PORT}$"; then break; fi
+    if ! kill -0 "$INSPECTOR_PID" 2>/dev/null; then
+      echo "FlowKit Inspector exited before listening. Log tail:" >&2
+      tail -40 "$INSPECTOR_LOG" >&2 || true
+      exit 1
+    fi
+    sleep 0.5
+  done
+  if ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -Eq "(^|:)${FLOWKIT_INSPECTOR_PORT}$"; then
+    echo "Timed out waiting for the FlowKit Inspector on 127.0.0.1:${FLOWKIT_INSPECTOR_PORT}. Log tail:" >&2
+    tail -40 "$INSPECTOR_LOG" >&2 || true
+    exit 1
+  fi
+  echo "[flowkit] Inspector ready: http://127.0.0.1:${FLOWKIT_INSPECTOR_PORT}/"
+fi
+
 # ---------- launch Deepkode ---------------------------------------------------
 
 export DEEPKODE_FLOWKIT_SOCKET="$FLOWKIT_SERVICE_SOCKET"
@@ -265,11 +376,21 @@ else
   echo "   http://127.0.0.1:${DEEPKODE_PORT}/"
 fi
 echo " FlowKit schema: $FLOWKIT_SCHEMA"
+if [[ "$FLOWKIT_INSPECTOR_ENABLED" == "1" ]]; then
+  echo " FlowKit Inspector: http://127.0.0.1:${FLOWKIT_INSPECTOR_PORT}/"
+  echo " Inspector token:   $(cat "$INSPECTOR_TOKEN_FILE")"
+  echo " Inspector scope:   namespace ${FLOWKIT_INSPECTOR_NAMESPACE} (read-only)"
+fi
 echo " Sidecar log:   $SIDECAR_LOG"
-echo " Press Ctrl+C to stop Deepkode and the FlowKit sidecar."
+echo " Press Ctrl+C to stop Deepkode, the FlowKit sidecar and the Inspector."
 echo " PostgreSQL remains running for the next start."
 echo "============================================================"
 echo
 
 cd "$REPO_ROOT"
-mise exec -- node dsh/launcher.mjs
+mise exec -- node dsh/launcher.mjs &
+LAUNCHER_PID=$!
+# Wait in the background so bash runs INT/TERM traps immediately (it does not
+# wait for a foreground child) and cleanup can stop Deepkode, the Inspector
+# and the sidecar together.
+wait "$LAUNCHER_PID"
