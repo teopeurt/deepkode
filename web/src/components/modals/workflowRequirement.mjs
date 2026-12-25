@@ -47,3 +47,67 @@ export const composeWorkflowDescription = ({ what, expected, criteria, constrain
     .map((section) => `## ${section.heading}\n${section.value}`)
     .join('\n\n');
 };
+
+const HEADING_KEYS = new Map([
+  ['what should change', 'what'],
+  ['what', 'what'],
+  ['expected behaviour', 'expected'],
+  ['expected behavior', 'expected'],
+  ['expected', 'expected'],
+  ['acceptance criteria', 'criteria'],
+  ['acceptance', 'criteria'],
+  ['constraints / out of scope', 'constraints'],
+  ['constraints or out of scope', 'constraints'],
+  ['constraints/out of scope', 'constraints'],
+  ['constraints', 'constraints'],
+  ['out of scope', 'constraints'],
+]);
+
+const normalizeHeading = (heading) =>
+  heading
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .replace(/\s*\([^)]*\)\s*$/, '');
+
+/**
+ * Parse a workflow card description back into the split requirement fields.
+ * Markdown `## heading` sections map onto what/expected/criteria/constraints;
+ * a description without recognised headings falls back to `what`.
+ */
+export const parseWorkflowRequirement = (description) => {
+  const empty = { what: '', expected: '', criteria: '', constraints: '' };
+  if (typeof description !== 'string' || description.trim().length === 0) return empty;
+
+  const raw = description.replace(/\r\n?/g, '\n');
+  const buckets = { what: [], expected: [], criteria: [], constraints: [] };
+  const preamble = [];
+  let current = null;
+  let matchedAny = false;
+
+  for (const line of raw.split('\n')) {
+    const match = /^\s*##\s+(.+?)\s*$/.exec(line);
+    if (match) {
+      const key = HEADING_KEYS.get(normalizeHeading(match[1]));
+      if (key) {
+        current = key;
+        matchedAny = true;
+        continue;
+      }
+    }
+    if (current) buckets[current].push(line);
+    else preamble.push(line);
+  }
+
+  if (!matchedAny) return { ...empty, what: raw.trim() };
+
+  const out = {
+    what: buckets.what.join('\n').trim(),
+    expected: buckets.expected.join('\n').trim(),
+    criteria: buckets.criteria.join('\n').trim(),
+    constraints: buckets.constraints.join('\n').trim(),
+  };
+  const pre = preamble.join('\n').trim();
+  if (pre) out.what = out.what ? `${pre}\n\n${out.what}` : pre;
+  return out;
+};

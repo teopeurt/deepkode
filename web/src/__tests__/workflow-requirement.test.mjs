@@ -6,6 +6,7 @@ import {
   WORKFLOW_REQUIREMENT_FIELDS,
   composeWorkflowDescription,
   missingWorkflowRequirement,
+  parseWorkflowRequirement,
 } from '../components/modals/workflowRequirement.mjs';
 
 test('workflow requirement has three required fields', () => {
@@ -38,4 +39,39 @@ test('composeWorkflowDescription emits markdown sections in order and drops empt
   );
   assert.equal(composeWorkflowDescription({ what: 'x', expected: 'y', criteria: 'z' }),
     '## What should change\nx\n\n## Expected behaviour\ny\n\n## Acceptance criteria\nz');
+});
+
+test('parseWorkflowRequirement round-trips composed markdown sections', () => {
+  const fields = {
+    what: 'Add scan directory',
+    expected: 'prints files and counts',
+    criteria: 'exit 0; README updated',
+    constraints: 'no new deps',
+  };
+  assert.deepEqual(parseWorkflowRequirement(composeWorkflowDescription(fields)), fields);
+});
+
+test('parseWorkflowRequirement maps heading aliases and partial sections', () => {
+  const parsed = parseWorkflowRequirement(
+    'Intro context\n\n## What should change (required)\nChange X\n\n## Expected behavior\nBehaves Y\n\n## Constraints or out of scope\nKeep Z',
+  );
+  assert.equal(parsed.what, 'Intro context\n\nChange X');
+  assert.equal(parsed.expected, 'Behaves Y');
+  assert.equal(parsed.criteria, '');
+  assert.equal(parsed.constraints, 'Keep Z');
+});
+
+test('parseWorkflowRequirement falls back to the whole description in what', () => {
+  assert.deepEqual(
+    parseWorkflowRequirement('  Fix the login redirect and cover it with tests  '),
+    { what: 'Fix the login redirect and cover it with tests', expected: '', criteria: '', constraints: '' },
+  );
+  assert.deepEqual(
+    parseWorkflowRequirement(''),
+    { what: '', expected: '', criteria: '', constraints: '' },
+  );
+  assert.deepEqual(
+    parseWorkflowRequirement(null),
+    { what: '', expected: '', criteria: '', constraints: '' },
+  );
 });

@@ -41,6 +41,21 @@ test('startWorkflowRequest posts /api/projects/:pid/workflows with the start con
   assert.deepEqual(out, { card_id: 'c-1', run_id: 'run-1' });
 });
 
+test('startWorkflowRequest retry carries card_id alongside the editable requirement', async () => {
+  const { startWorkflowRequest } = await import('../api/workflow-client.mjs');
+  const { fetchImpl, calls } = stubFetch(202, { card_id: 'c-1', run_id: 'run-2' });
+  await startWorkflowRequest(
+    'p-1',
+    { card_id: 'c-1', title: 'Retry', description: '## What should change\nDo it' },
+    { fetchImpl },
+  );
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    card_id: 'c-1',
+    title: 'Retry',
+    description: '## What should change\nDo it',
+  });
+});
+
 test('getWorkflowRequest GETs /api/workflows/:runId and returns the parsed detail', async () => {
   const { getWorkflowRequest } = await import('../api/workflow-client.mjs');
   const detail = { run_id: 'run-1', card_id: 'c-1', status: 'Running', stage: 'execute', tasks: [] };

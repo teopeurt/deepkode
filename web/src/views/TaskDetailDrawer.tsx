@@ -13,6 +13,7 @@ import {
   type TaskState,
 } from '../store/projection';
 import { StatusPill } from '../components/StatusPill';
+import { RetryWorkflowModal } from '../components/modals/RetryWorkflowModal';
 import { TrajectoryView } from './TrajectoryView';
 import { SessionLog, SessionLogFailure } from '../components/SessionLog';
 import { Markdown } from '../components/Markdown';
@@ -32,6 +33,9 @@ const TABS: { id: DrawerTab; label: string }[] = [
 
 /** FlowKit terminal statuses (mirrors TERMINAL_STATUSES in dsh/rc3/deepkode-flowkit.js). */
 const WF_TERMINAL = new Set(['Completed', 'Failed', 'Cancelled', 'Terminated']);
+
+/** Terminal workflow states that can be retried with an editable requirement. */
+const WF_RETRYABLE = new Set(['Failed', 'Cancelled', 'Terminated']);
 
 export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string }) {
   const tab = useUi((s) => s.tab);
@@ -104,6 +108,7 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
   const [wfDetail, setWfDetail] = useState<WorkflowRunDetail | null>(null);
   const [wfError, setWfError] = useState('');
   const [wfReload, setWfReload] = useState(0);
+  const [retryOpen, setRetryOpen] = useState(false);
   useEffect(() => {
     if (!wfSummary?.run_id) { setWfDetail(null); setWfError(''); return; }
     let alive = true;
@@ -336,6 +341,7 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
 
   // —— Trajectory (dsh model: grouped by turn · #N row records · offset time · tool durations) ——
   return (
+    <>
     <aside id="drawer" className="open">
       <div className="drawer-head">
         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
@@ -387,6 +393,9 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
             <span className="tag">stage · {wfDetail?.stage ?? wfSummary.stage}</span>
             {!WF_TERMINAL.has(wfDetail?.status ?? wfSummary.status) ? (
               <Button mini variant="ghost" onClick={cancelWorkflowRun} disabled={!online} title="Cancel the FlowKit run (FlowKit marks cancelled first; late work is fenced)">⏹ Cancel workflow</Button>
+            ) : null}
+            {WF_RETRYABLE.has(wfDetail?.status ?? wfSummary.status) ? (
+              <Button mini variant="ghost" onClick={() => setRetryOpen(true)} disabled={!online} title="Start a new run for this card with an editable requirement">↻ Retry workflow</Button>
             ) : null}
           </div>
           {wfError ? <div style={{ color: 'var(--yellow)', marginTop: 4 }}>Workflow detail unavailable: {wfError}</div> : null}
@@ -543,5 +552,11 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
         </div>
       ) : null}
     </aside>
+    <RetryWorkflowModal
+      pid={pid}
+      card={retryOpen ? { id: cardId, title: card.title, description: card.description ?? '' } : null}
+      onClose={() => setRetryOpen(false)}
+    />
+    </>
   );
 }

@@ -135,6 +135,8 @@ export interface WorkflowRunDetail extends WorkflowSummary {
 
 /** POST /api/projects/:pid/workflows body (local mode requires confirm_local). */
 export interface StartWorkflowInput {
+  /** Existing card to retry (only when its latest run is terminal). */
+  card_id?: string;
   title: string;
   description?: string;
   confirm_local?: boolean;

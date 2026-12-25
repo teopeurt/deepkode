@@ -182,7 +182,8 @@ class Storage {
         PRIMARY KEY (project_id, id)
       );
 
-      -- FlowKit workflow linkage (plan Task 3): one FlowKit run per card/namespace; run_json/context_json stay unparsed here (the workflow service layer parses them)
+      -- FlowKit workflow linkage (plan Task 3): multiple runs per card/namespace are kept
+      -- (retry a terminal run starts a new row; getWorkflowRunByCard returns the latest)
       CREATE TABLE IF NOT EXISTS workflow_runs (
         run_id TEXT PRIMARY KEY,
         namespace TEXT NOT NULL,
@@ -193,10 +194,10 @@ class Storage {
         run_json TEXT NOT NULL DEFAULT '{}',
         context_json TEXT NOT NULL DEFAULT '{}',
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        UNIQUE(namespace, card_id)
+        updated_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_workflow_runs_project ON workflow_runs(project_id);
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_card ON workflow_runs(namespace, card_id);
 
       -- Activity operation key → DSH session/result mapping (retry idempotency: same key reuses the same session on replay)
       CREATE TABLE IF NOT EXISTS workflow_activity_state (
@@ -247,6 +248,43 @@ class Storage {
     if (!kbHave.has("applicability")) {
       this.db.exec(`ALTER TABLE kb_notes ADD COLUMN applicability TEXT NOT NULL DEFAULT ''`);
     }
+    this.migrateWorkflowRunsDropUniqueCard();
+  }
+  /** Older databases carry UNIQUE(namespace, card_id) on workflow_runs, which
+   * blocked retrying a card with a fresh run row. Rebuild the table without
+   * that constraint while keeping every historical run row. */
+  migrateWorkflowRunsDropUniqueCard() {
+    const indexes = this.db.prepare(`PRAGMA index_list('workflow_runs')`).all();
+    const hasCardUnique = indexes.some((idx) => {
+      if (!idx.unique) return false;
+      const cols = this.db.prepare(`PRAGMA index_info('${idx.name}')`).all().map((c) => c.name);
+      return cols.length === 2 && cols.includes("namespace") && cols.includes("card_id");
+    });
+    if (!hasCardUnique) return;
+    this.db.exec(`
+      BEGIN;
+      ALTER TABLE workflow_runs RENAME TO workflow_runs_old;
+      DROP INDEX IF EXISTS idx_workflow_runs_project;
+      DROP INDEX IF EXISTS idx_workflow_runs_card;
+      CREATE TABLE workflow_runs (
+        run_id TEXT PRIMARY KEY,
+        namespace TEXT NOT NULL,
+        card_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        run_json TEXT NOT NULL DEFAULT '{}',
+        context_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO workflow_runs (run_id, namespace, card_id, project_id, status, stage, run_json, context_json, created_at, updated_at)
+        SELECT run_id, namespace, card_id, project_id, status, stage, run_json, context_json, created_at, updated_at FROM workflow_runs_old;
+      DROP TABLE workflow_runs_old;
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_project ON workflow_runs(project_id);
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_card ON workflow_runs(namespace, card_id);
+      COMMIT;
+    `);
   }
   // ---------- Projects ----------
   upsertProject(id, name, path, configJson) {
@@ -630,7 +668,9 @@ class Storage {
     return row ? rowToWorkflowRun(row) : void 0;
   }
   getWorkflowRunByCard(namespace, cardId) {
-    const row = this.db.prepare("SELECT * FROM workflow_runs WHERE namespace = ? AND card_id = ?").get(namespace, cardId);
+    const row = this.db.prepare(
+      "SELECT * FROM workflow_runs WHERE namespace = ? AND card_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1"
+    ).get(namespace, cardId);
     return row ? rowToWorkflowRun(row) : void 0;
   }
   listWorkflowRuns() {

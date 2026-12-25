@@ -72,7 +72,7 @@ function freshStorage() {
   return { storage, dir };
 }
 
-test('workflow run rows round-trip and reject a duplicate (namespace, card_id)', () => {
+test('workflow run rows round-trip; multiple runs per card are kept and latest-wins lookup returns the newest', () => {
   const { storage, dir } = freshStorage();
   try {
     const run = storage.createWorkflowRun({
@@ -100,20 +100,19 @@ test('workflow run rows round-trip and reject a duplicate (namespace, card_id)',
     assert.equal(reloaded.context_json, '{"facts":{"triage":{"route":"proceed"}}}');
     assert.ok(reloaded.updated_at >= reloaded.created_at);
 
-    // same card in the same namespace must be rejected even with a new run id
-    assert.throws(
-      () => storage.createWorkflowRun({ ...reloaded, run_id: 'run-2' }),
-      /UNIQUE/,
-    );
-    // the same run id in a different card/namespace is a different row key
+    // a retry appends a new row for the same card/namespace; the old row stays
+    const second = storage.createWorkflowRun({ ...reloaded, run_id: 'run-2' });
+    assert.equal(second.run_id, 'run-2');
+    assert.equal(storage.getWorkflowRunByCard('deepkode', 'c-1').run_id, 'run-2');
+    assert.equal(storage.getWorkflowRun('run-1').status, 'Completed');
+    assert.deepEqual(storage.listWorkflowRuns().map((r) => r.run_id).sort(), ['run-1', 'run-2']);
+    // the same run id in a different card still collides on the primary key
     assert.throws(
       () => storage.createWorkflowRun({ ...reloaded, card_id: 'c-2' }),
       /UNIQUE/,
     );
 
-    assert.equal(storage.getWorkflowRunByCard('deepkode', 'c-1').run_id, 'run-1');
     assert.equal(storage.getWorkflowRunByCard('deepkode', 'missing'), undefined);
-    assert.deepEqual(storage.listWorkflowRuns().map((r) => r.run_id), ['run-1']);
     assert.equal(storage.deleteWorkflowRun('run-1'), true);
     assert.equal(storage.getWorkflowRun('run-1'), undefined);
     assert.equal(storage.deleteWorkflowRun('run-1'), false);

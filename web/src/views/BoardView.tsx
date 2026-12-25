@@ -12,6 +12,7 @@ import {
 } from '../store/projection';
 import { LoadingState } from '../components/LoadingState';
 import { StatusPill } from '../components/StatusPill';
+import { RetryWorkflowModal } from '../components/modals/RetryWorkflowModal';
 // @ts-expect-error pure board module ships no type declarations (allowJs is off by design)
 import { boardColumns, workflowPill } from './workflowBoard.mjs';
 
@@ -22,6 +23,9 @@ interface BoardColumn {
 }
 
 type ColumnTone = 'Pending' | 'Running' | 'Failed' | 'Done';
+
+/** Workflow run states that may be retried with an editable requirement. */
+const WF_RETRYABLE = new Set(['Failed', 'Cancelled', 'Terminated']);
 
 const shortRunId = (runId: string) => (runId.length > 11 ? runId.slice(0, 11) : runId);
 
@@ -43,6 +47,7 @@ export function BoardView({ pid }: { pid: string }) {
   const [defLoading, setDefLoading] = useState(true);
   const [milestoneFilter, setMilestoneFilter] = useState<string | null>(null);
   const [wfById, setWfById] = useState<Record<string, api.WorkflowSummary | null>>({});
+  const [retryTarget, setRetryTarget] = useState<CardState | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -123,6 +128,7 @@ export function BoardView({ pid }: { pid: string }) {
   const milestones = [...new Set(all.map((c) => c.milestone).filter((m): m is string => !!m))].sort((a, b) => a.localeCompare(b, 'zh'));
 
   return (
+    <>
     <div className="kanban-wrap">
       {milestones.length > 0 ? (
         <div className="kbar" role="tablist" aria-label="Filter by milestone">
@@ -176,7 +182,11 @@ export function BoardView({ pid }: { pid: string }) {
                 const execCount = c.execution_count ?? Object.keys(c.executions).length;
                 let act: React.ReactNode = null;
                 if (wf) {
-                  act = <span className="run-state">Stage from workflow run · control via card detail</span>;
+                  act = WF_RETRYABLE.has(wf.status) ? (
+                    <button className="btn mini ghost" onClick={(e) => { e.stopPropagation(); setRetryTarget(c); }}>Retry workflow</button>
+                  ) : (
+                    <span className="run-state">Stage from workflow run · control via card detail</span>
+                  );
                 } else if (st === 'Pending') {
                   act = unmet.length
                     ? <span className="run-state">Waiting on upstream: {unmet.join(', ')}</span>
@@ -231,5 +241,11 @@ export function BoardView({ pid }: { pid: string }) {
         ))}
       </div>
     </div>
+    <RetryWorkflowModal
+      pid={pid}
+      card={retryTarget ? { id: retryTarget.id, title: retryTarget.title, description: retryTarget.description ?? '' } : null}
+      onClose={() => setRetryTarget(null)}
+    />
+    </>
   );
 }
