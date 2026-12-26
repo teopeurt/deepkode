@@ -39,11 +39,26 @@ import {
   sanitizeWorkflowLayout,
   validateWorkflowDefinition,
 } from './flowkit-definition.js'
+import {
+  MAX_ACTIVITIES,
+  MAX_ARTIFACTS,
+  MAX_TRANSITIONS,
+  extractSessionToolChanges,
+  extractTransitions,
+  isPlainObject,
+  normalizeObservedChanges,
+  parseJsonObject,
+  parseReportedArtifacts,
+  safeLabel,
+  safeSessionId,
+} from './flowkit-evidence.js'
 
 export const name = 'deepkode-flowkit'
 export const inject = ['deepkodeBoard', 'deepkodeStorage', 'deepkodeTasks']
 
 const TERMINAL_STATUSES = new Set(['Completed', 'Failed', 'Cancelled', 'Terminated'])
+const MAX_BRIEF_TITLE = 512
+const MAX_BRIEF_DESCRIPTION = 32 * 1024
 
 const flowkitError = (message, code) => Object.assign(new Error(message), { code })
 
@@ -129,6 +144,57 @@ function extractTasks(run) {
   return stepResultTasks(run)
 }
 
+const TASK_STATUS = {
+  Pending: 'pending',
+  Retrying: 'retrying',
+  Succeeded: 'completed',
+  Failed: 'failed',
+  Cancelled: 'cancelled',
+  Running: 'running',
+  Completed: 'completed',
+  Done: 'completed',
+}
+
+function normalizeActivityStatus(value) {
+  if (typeof value !== 'string') return null
+  const status = value.trim()
+  if (!status) return null
+  return TASK_STATUS[status] ?? TASK_STATUS[status.toLowerCase()] ?? safeLabel(status, 40).toLowerCase()
+}
+
+function runStatusToActivity(status) {
+  const value = typeof status === 'string' ? status.toLowerCase() : ''
+  if (value === 'running' || value === 'starting') return 'running'
+  if (value === 'pending') return 'pending'
+  if (value === 'failed') return 'failed'
+  if (value === 'cancelled' || value === 'terminated') return 'cancelled'
+  return 'unknown'
+}
+
+function parseOperationKey(runId, key) {
+  if (typeof key !== 'string' || !key.startsWith(`${runId}:`)) return null
+  const rest = key.slice(runId.length + 1)
+  const split = rest.indexOf(':')
+  if (split <= 0) return null
+  const handler = rest.slice(0, split)
+  const ref = rest.slice(split + 1)
+  if (!handler || !ref) return null
+  return { handler, ref }
+}
+
+function activityLabel(handler, ref) {
+  if (handler === 'kernel.system_step') {
+    if (ref === 'triage') return 'Triage'
+    if (ref === 'assess_code') return 'Assess code'
+    return `System step ${safeLabel(ref, 80)}`
+  }
+  if (handler === 'kernel.plan') return 'Plan'
+  if (handler === 'kernel.synthesize') return 'Synthesize'
+  if (handler === 'kernel.branch_task') return `Task ${safeLabel(ref, 80)}`
+  const suffix = ref !== 'main' ? ` ${safeLabel(ref, 80)}` : ''
+  return `${safeLabel(handler, 80)}${suffix}`
+}
+
 /**
  * Build the workflow service. Tests instantiate this directly with injected
  * fakes (clientFactory/activities/createBridge); production goes through
@@ -144,6 +210,7 @@ export function createFlowkitService({
   activitiesFactory,
   createBridge,
   activityContext,
+  readSessionEvents = null,
   pollDelayMs = 100,
   /** Idle cycles before the run is reported stalled (100ms default poll). */
   maxIdleCycles = 600,
@@ -377,6 +444,7 @@ export function createFlowkitService({
         return
       }
       const t = await guarded(runId, () => client.tick({ namespace: cfg.namespace, runId }), outage)
+      if (isStopped(runId)) return
       if (t?.run) await persistSnapshot(runId, t.run)
       await delay(pollDelayMs)
     }
@@ -518,7 +586,10 @@ export function createFlowkitService({
       // JSON at start time (active stored template, else the Spec §4 default).
       definitionJson: activeDefinitionJson(),
       inputJson: JSON.stringify(subject),
-    }).then((started) => persistSnapshot(runId, started?.run)))
+    }).then((started) => {
+      if (isStopped(runId)) return
+      return persistSnapshot(runId, started?.run)
+    }))
     return { runId, cardId: card.id }
   }
 
@@ -538,6 +609,7 @@ export function createFlowkitService({
         // executor unavailable: fall back to the persisted snapshot
       }
     }
+    const detail = await buildWorkflowDetail(row, run)
     return {
       run_id: row.run_id,
       card_id: row.card_id,
@@ -546,6 +618,204 @@ export function createFlowkitService({
       stage: run?.stage ?? row.stage,
       tasks: extractTasks(run),
       workflow: run ?? {},
+      detail,
+    }
+  }
+
+  /**
+   * Bounded, allowlisted detail for the workflow drawer: pinned run brief,
+   * chronological stage transitions, mapped activity outcomes/sessions, and
+   * recorded workspace artifacts. Legacy mixed evidence is never promoted to
+   * verified without structured tool evidence or a run-owned session tool
+   * result; model claims stay in diagnostics.reported_artifacts only.
+   */
+  async function buildWorkflowDetail(row, run) {
+    let truncated = false
+    const context = parseJsonObject(row.context_json)
+    const runInput = isPlainObject(run?.input) ? run.input : {}
+    const pickText = (...values) => values.find((value) => typeof value === 'string' && value.length > 0) ?? ''
+    let title = pickText(context.title, runInput.title)
+    let description = pickText(context.description, runInput.description)
+    if (title.length > MAX_BRIEF_TITLE) {
+      title = title.slice(0, MAX_BRIEF_TITLE)
+      truncated = true
+    }
+    if (description.length > MAX_BRIEF_DESCRIPTION) {
+      description = description.slice(0, MAX_BRIEF_DESCRIPTION)
+      truncated = true
+    }
+    const brief = { title, description }
+
+    const { transitions, truncated: transitionsTruncated } = extractTransitions(run, { limit: MAX_TRANSITIONS })
+    if (transitionsTruncated) truncated = true
+
+    let rows = []
+    try {
+      rows = storage.listWorkflowActivityState?.(row.run_id) ?? []
+    } catch {
+      rows = []
+    }
+    rows = rows
+      .filter(isPlainObject)
+      .slice()
+      .sort((a, b) => {
+        const aTime = Number(a.updated_at) || 0
+        const bTime = Number(b.updated_at) || 0
+        return aTime === bTime
+          ? String(a.operation_key).localeCompare(String(b.operation_key))
+          : aTime - bTime
+      })
+
+    const taskStatuses = new Map()
+    for (const task of extractTasks(run)) {
+      if (!isPlainObject(task)) continue
+      const id = typeof task.id === 'string' ? task.id : (typeof task.task_id === 'string' ? task.task_id : null)
+      const status = normalizeActivityStatus(task.status)
+      if (id && status) taskStatuses.set(id, status)
+    }
+
+    const activities = []
+    const artifactMap = new Map()
+    const reportedMap = new Map()
+    const sessionCache = new Map()
+    let malformedActivityRows = 0
+    let sessionEvidenceErrors = 0
+
+    const addArtifact = (change) => {
+      const existing = artifactMap.get(change.path)
+      if (existing) {
+        if (change.kind === 'created') existing.kind = 'created'
+        return
+      }
+      if (artifactMap.size >= MAX_ARTIFACTS) {
+        truncated = true
+        return
+      }
+      artifactMap.set(change.path, { path: change.path, kind: change.kind })
+    }
+
+    const addReported = (item) => {
+      if (artifactMap.has(item.path) || reportedMap.has(item.path)) return
+      if (reportedMap.size >= MAX_ARTIFACTS) {
+        truncated = true
+        return
+      }
+      reportedMap.set(item.path, { path: item.path, kind: item.kind, provenance: 'model-reported' })
+    }
+
+    const readSessionChanges = async (sid) => {
+      if (sessionCache.has(sid)) return sessionCache.get(sid)
+      if (typeof readSessionEvents !== 'function') {
+        sessionEvidenceErrors += 1
+        const result = { changes: [], truncated: false }
+        sessionCache.set(sid, result)
+        return result
+      }
+      try {
+        const result = extractSessionToolChanges(await readSessionEvents(sid), { limit: MAX_ARTIFACTS })
+        sessionCache.set(sid, result)
+        return result
+      } catch {
+        sessionEvidenceErrors += 1
+        const result = { changes: [], truncated: false }
+        sessionCache.set(sid, result)
+        return result
+      }
+    }
+
+    for (const activityRow of rows) {
+      if (activities.length >= MAX_ACTIVITIES) {
+        truncated = true
+        break
+      }
+      const parsedKey = parseOperationKey(row.run_id, activityRow.operation_key)
+      if (!parsedKey) {
+        malformedActivityRows += 1
+        continue
+      }
+      const { handler, ref } = parsedKey
+      const label = activityLabel(handler, ref)
+      let state = null
+      try {
+        state = JSON.parse(activityRow.state_json)
+      } catch {
+        state = null
+      }
+      const malformed = !isPlainObject(state)
+      if (malformed) malformedActivityRows += 1
+
+      const isBranch = handler === 'kernel.branch_task'
+      const sessionId = malformed ? null : safeSessionId(state.session_id)
+      const taskId = isBranch ? safeLabel(ref, 120) : undefined
+      let status = 'unknown'
+      if (!malformed) {
+        const snapshotStatus = taskId ? taskStatuses.get(taskId) : undefined
+        if (isBranch && snapshotStatus) status = snapshotStatus
+        else if (Object.prototype.hasOwnProperty.call(state, 'output') && state.output !== undefined) status = 'completed'
+        else if (state.pending === true) status = runStatusToActivity(run?.status ?? row.status)
+        else if (snapshotStatus) status = snapshotStatus
+      }
+      const activity = { label, status }
+      if (taskId) activity.task_id = taskId
+      if (sessionId) activity.session_id = sessionId
+      activities.push(activity)
+
+      if (malformed || !isBranch) continue
+
+      if (Array.isArray(state.observed_changes)) {
+        const observed = normalizeObservedChanges(state.observed_changes, { limit: MAX_ARTIFACTS })
+        if (observed.truncated || state.observed_changes_truncated === true) truncated = true
+        for (const change of observed.changes) addArtifact(change)
+      }
+
+      const reported = parseReportedArtifacts(state.output?.evidence, { limit: MAX_ARTIFACTS })
+      if (reported.truncated) truncated = true
+      for (const item of reported.reported) addReported(item)
+
+      if (!sessionId) continue
+      let hasStructured = Array.isArray(state.observed_changes)
+      let localEvidence = null
+      try {
+        localEvidence = storage.getLocalEvidence?.(sessionId) ?? null
+      } catch {
+        localEvidence = null
+      }
+      if (isPlainObject(localEvidence) && Array.isArray(localEvidence.changes)) {
+        hasStructured = true
+        if (localEvidence.truncated === true) truncated = true
+        const observed = normalizeObservedChanges(localEvidence.changes, { limit: MAX_ARTIFACTS })
+        if (observed.truncated) truncated = true
+        for (const change of observed.changes) addArtifact(change)
+      }
+      if (!hasStructured) {
+        const sessionChanges = await readSessionChanges(sessionId)
+        if (sessionChanges.truncated) truncated = true
+        for (const change of sessionChanges.changes) addArtifact(change)
+      }
+    }
+
+    const artifacts = [...artifactMap.values()]
+    const reportedArtifacts = [...reportedMap.values()].filter((item) => !artifactMap.has(item.path))
+    const artifactsStatus = artifacts.length > 0
+      ? 'recorded'
+      : reportedArtifacts.length > 0
+        ? 'reported'
+        : (malformedActivityRows > 0 || sessionEvidenceErrors > 0)
+          ? 'unavailable'
+          : 'none'
+
+    return {
+      brief,
+      transitions,
+      activities,
+      artifacts,
+      truncated,
+      diagnostics: {
+        artifacts_status: artifactsStatus,
+        reported_artifacts: reportedArtifacts,
+        malformed_activity_rows: malformedActivityRows,
+        session_evidence_errors: sessionEvidenceErrors,
+      },
     }
   }
 
@@ -676,11 +946,18 @@ export function apply(ctx, config = {}) {
   const board = ctx.get('deepkodeBoard')
   const storage = ctx.get('deepkodeStorage')?.storage
   const tasks = ctx.get('deepkodeTasks')
+  const sessionData = ctx.get?.('sessionData') ?? ctx.sessionData ?? null
   const service = createFlowkitService({
     board,
     storage,
     tasks,
     config,
+    readSessionEvents: sessionData && typeof sessionData.open === 'function'
+      ? async (sessionId) => {
+          const read = await sessionData.open(sessionId, { mode: 'read' })
+          return read.readEvents()
+        }
+      : null,
     activityContext: {
       ctx,
       localMode: Boolean(config.localMode),

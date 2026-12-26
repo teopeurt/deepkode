@@ -406,6 +406,10 @@ test('branch_task in local mode writes through the scoped workspace tools only a
     assert.ok(row)
     assert.match(row.state_json, /"session_id":"task-/)
     assert.match(row.state_json, /"summary":"fixed"/)
+    const state = JSON.parse(row.state_json)
+    assert.deepEqual(state.observed_changes, [{ path: 'notes.txt', kind: 'created' }])
+    assert.equal(state.observed_changes_truncated, false)
+    assert.deepEqual(state.output.evidence, ['tests passed', 'created notes.txt'])
   } finally {
     h.cleanup()
   }
@@ -441,6 +445,8 @@ test('branch_task in standard mode mounts scoped workspace tools and records fil
     assert.deepEqual(h.created[0].tools.registered.map((t) => t.name).sort(), ['read_workspace_text', 'write_workspace_text'])
     assert.equal(readFileSync(join(h.workspace, 'notes.txt'), 'utf8'), 'after\n')
     assert.deepEqual(result.output.evidence, ['tests passed', 'created notes.txt'])
+    const state = JSON.parse(h.storage.getWorkflowActivityState('run-1', 'run-1:kernel.branch_task:t1').state_json)
+    assert.deepEqual(state.observed_changes, [{ path: 'notes.txt', kind: 'created' }])
   } finally {
     h.cleanup()
   }

@@ -16,6 +16,7 @@
 
 const ALLOWED_TASK_AGENTS = new Set(['coder', 'tester'])
 const MAX_PLAN_TASKS = 8
+import { normalizeObservedChanges } from './flowkit-evidence.js'
 
 function taskList(raw) {
   if (Array.isArray(raw)) return raw
@@ -220,8 +221,8 @@ export function createFlowkitActivities({
     input: { ...(context?.input ?? {}), ...(input ?? {}) },
   })
 
-  const commit = (context, handler, output, sessionId) => {
-    saveState(context, handler, { output, session_id: sessionId ?? null })
+  const commit = (context, handler, output, sessionId, extra = {}) => {
+    saveState(context, handler, { output, session_id: sessionId ?? null, ...extra })
     return { ok: true, output }
   }
 
@@ -477,7 +478,13 @@ export function createFlowkitActivities({
     if (JSON.stringify(output).length > MAX_OUTPUT_BYTES) {
       return { ok: false, error: 'branch task output exceeds the 65536-byte bound', retryable: false }
     }
-    return commit(runContext, 'kernel.branch_task', output, run.sid)
+    // Persist structured tool-observed changes separately from model-reported
+    // summaries/evidence so detail reads never have to trust model text.
+    const observed = normalizeObservedChanges(run.changes)
+    return commit(runContext, 'kernel.branch_task', output, run.sid, {
+      observed_changes: observed.changes,
+      observed_changes_truncated: observed.truncated,
+    })
   }
 
   // ---- kernel.synthesize ----------------------------------------------------
