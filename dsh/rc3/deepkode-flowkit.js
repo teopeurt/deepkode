@@ -438,14 +438,6 @@ export function createFlowkitService({
           'FLOWKIT_INVALID_REQUEST',
         )
       }
-      card.title = nextTitle
-      card.description = nextDescription
-      storage.upsertCard({
-        id: card.id, project_id: pid, title: nextTitle, description: nextDescription,
-        kind: card.kind ?? 'workflow', milestone: card.milestone ?? null,
-        criteria: card.criteria ?? null, deps: card.deps ?? [], budget: card.budget ?? null,
-        created_at: card.created_at ?? Date.now(),
-      })
     } else {
       const created = Date.now()
       const newId = `c-${created.toString(36)}-${randomUUID().slice(0, 4)}`
@@ -498,6 +490,17 @@ export function createFlowkitService({
     // startKernel + driver run in the background: the caller (HTTP handler) is
     // never blocked on triage/assessment activities. Failures after acceptance
     // land on the run as Failed and are visible via getWorkflow.
+    if (cardId) {
+      storage.upsertCard({
+        id: card.id, project_id: pid, title: nextTitle, description: nextDescription,
+        kind: card.kind ?? 'workflow', milestone: card.milestone ?? null,
+        criteria: card.criteria ?? null, deps: card.deps ?? [], budget: card.budget ?? null,
+        created_at: card.created_at ?? Date.now(),
+      })
+      card.title = nextTitle
+      card.description = nextDescription
+    }
+
     const subject = {
       projectId: pid,
       cardId: card.id,

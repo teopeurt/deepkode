@@ -27,6 +27,9 @@ export function RetryWorkflowModal({
 }) {
   const toast = useUi((s) => s.toast);
   const localMode = useProjection((s) => s.localMode);
+  const projectPath = useProjection((s) => s.projects[pid]?.path ?? '');
+  const [confirmedPath, setConfirmedPath] = useState('');
+  const confirmLocal = Boolean(projectPath && confirmedPath === projectPath);
 
   const [title, setTitle] = useState('');
   const [what, setWhat] = useState('');
@@ -55,6 +58,7 @@ export function RetryWorkflowModal({
     setCriteria(parsed.criteria ?? '');
     setConstraints(parsed.constraints ?? '');
     setNotes('');
+    setConfirmedPath('');
     setSubmitError('');
     setBusy(false);
     // Prefill once per opened card id; later projection refreshes must not wipe edits.
@@ -65,7 +69,7 @@ export function RetryWorkflowModal({
   const description = notes.trim()
     ? (composed ? `${composed}\n\nNotes: ${notes.trim()}` : `Notes: ${notes.trim()}`)
     : composed;
-  const canSubmit = Boolean(card && pid && title.trim() && description.trim() && !busy);
+  const canSubmit = Boolean(card && pid && title.trim() && missing.length === 0 && !busy && (!localMode || confirmLocal));
 
   const submit = async () => {
     if (!card || !pid || !canSubmit) return;
@@ -75,7 +79,7 @@ export function RetryWorkflowModal({
         card_id: card.id,
         title: title.trim(),
         description,
-        confirm_local: localMode ? true : undefined,
+        confirm_local: localMode ? confirmLocal : undefined,
       });
       setBusy(false);
       onClose();
@@ -130,6 +134,16 @@ export function RetryWorkflowModal({
         <label>Notes (optional · appended to the requirement)</label>
         <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
       </div>
+      {localMode ? (
+        <div className="field">
+          <strong>Local · no sandbox</strong>
+          <p>This retry can edit the original directory: <code>{projectPath || 'Project path unavailable'}</code>.</p>
+          <label>
+            <input type="checkbox" checked={confirmLocal} disabled={!projectPath} onChange={(e) => setConfirmedPath(e.target.checked ? projectPath : '')} />
+            I confirm this is the original directory I want edited.
+          </label>
+        </div>
+      ) : null}
       {submitError ? (
         <div className="ph-hint2" style={{ border: '1px solid var(--red, #d33)', borderRadius: 8, padding: 8, margin: '8px 0 10px', fontSize: 12.5, color: 'var(--red, #d33)', wordBreak: 'break-word' }}>
           ⚠ Retry failed: {submitError} —— the draft above is preserved; fix and retry.
