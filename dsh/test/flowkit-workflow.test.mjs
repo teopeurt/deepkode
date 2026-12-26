@@ -639,15 +639,29 @@ test('workflow HTTP routes: 202 start, GET detail, cancel, and typed 404', async
     const detail = await callRoute(routes, 'GET', `/api/workflows/${runId}`);
     assert.equal(detail.status, 200);
     assert.deepEqual(
-      { ...detail.body, workflow: undefined },
+      { ...detail.body, workflow: undefined, detail: undefined },
       {
         run_id: runId, card_id: cardId, project_id: 'p-1',
         status: 'Running', stage: 'triage',
         tasks: [{ id: 't1', agent: 'coder', status: 'completed' }],
         workflow: undefined,
+        detail: undefined,
       },
     );
     assert.equal(detail.body.workflow.status, 'Running');
+    assert.deepEqual(detail.body.detail, {
+      brief: { title: WORKFLOW_CARD.title, description: WORKFLOW_CARD.description },
+      transitions: [],
+      activities: [],
+      artifacts: [],
+      truncated: false,
+      diagnostics: {
+        artifacts_status: 'none',
+        reported_artifacts: [],
+        malformed_activity_rows: 0,
+        session_evidence_errors: 0,
+      },
+    });
 
     const cancelled = await callRoute(routes, 'POST', `/api/workflows/${runId}/cancel`);
     assert.equal(cancelled.status, 200);

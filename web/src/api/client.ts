@@ -127,11 +127,66 @@ export interface WorkflowSummary {
   tasks?: WorkflowTask[];
 }
 
+/** Requirement brief pinned to the selected workflow run. */
+export interface WorkflowRunBrief {
+  title: string;
+  description: string;
+}
+
+/** One chronological workflow stage transition. */
+export interface WorkflowRunTransition {
+  sequence: number;
+  from: string;
+  to: string;
+  action: string;
+}
+
+/** One workflow activity/branch outcome and its optional mapped DSH session. */
+export interface WorkflowRunActivity {
+  label: string;
+  task_id?: string;
+  session_id?: string;
+  status: string;
+}
+
+/** One workspace path recorded as changed by workflow tools for this run. */
+export interface WorkflowRunArtifact {
+  path: string;
+  kind: 'created' | 'modified';
+}
+
+/** Model-reported artifact claim that was not verified as recorded tool evidence. */
+export interface WorkflowReportedArtifact {
+  path: string;
+  kind: 'created' | 'modified';
+  provenance?: string;
+}
+
+/** Server diagnostics for workflow evidence completeness (optional in older backends). */
+export interface WorkflowRunDetailDiagnostics {
+  artifacts_status?: 'recorded' | 'reported' | 'unavailable' | 'none';
+  reported_artifacts?: WorkflowReportedArtifact[];
+  malformed_activity_rows?: number;
+  session_evidence_errors?: number;
+}
+
+/** Bounded workflow evidence exposed by GET /api/workflows/:runId (optional for older backends). */
+export interface WorkflowRunDetailDetail {
+  brief: WorkflowRunBrief;
+  transitions: WorkflowRunTransition[];
+  activities: WorkflowRunActivity[];
+  artifacts: WorkflowRunArtifact[];
+  truncated: boolean;
+  diagnostics?: WorkflowRunDetailDiagnostics;
+}
+
 /** GET /api/workflows/:runId —— Deepkode linkage + latest FlowKit snapshot (stage/status/tasks). */
 export interface WorkflowRunDetail extends WorkflowSummary {
   project_id?: string;
   /** Full latest FlowKit run snapshot (bounded JSON; FlowKit-owned). */
   workflow?: Record<string, unknown>;
+  /** Run-pinned brief, recorded transitions, activities, sessions, and artifacts. */
+  detail?: WorkflowRunDetailDetail;
 }
 
 /** POST /api/projects/:pid/workflows body (local mode requires confirm_local). */

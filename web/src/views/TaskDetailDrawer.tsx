@@ -5,6 +5,7 @@
 // Trajectory = the dsh trajectory model (see packages/client/ui-trajectory): grouped by turn, each row is #N · type tag · one-line summary ·
 // offset time; tool rows merge call+result (name / success / argument details / duration); a cost block + streaming tail at the bottom.
 import { useEffect, useRef, useState } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useUi, writeHash, openSession, type DrawerTab } from '../store/ui';
 import { listApprovals, decideApproval, getMetrics, getCard, getWorkflow, MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL, type WorkflowRunDetail, type WorkflowSummary } from '../api/client';
 import {
@@ -12,9 +13,10 @@ import {
   latestExecution, executionList,
   type TaskState,
 } from '../store/projection';
-import { StatusPill } from '../components/StatusPill';
+import { StatusPill, type PillStatus } from '../components/StatusPill';
 import { RetryWorkflowModal } from '../components/modals/RetryWorkflowModal';
 import { TrajectoryView } from './TrajectoryView';
+import { WorkflowDetailPane } from './WorkflowDetailPanels';
 import { SessionLog, SessionLogFailure } from '../components/SessionLog';
 import { Markdown } from '../components/Markdown';
 import { AcceptanceEvidence } from '../components/AcceptanceEvidence';
@@ -35,7 +37,9 @@ const TABS: { id: DrawerTab; label: string }[] = [
 const WF_TERMINAL = new Set(['Completed', 'Failed', 'Cancelled', 'Terminated']);
 
 // @ts-expect-error pure board module ships no type declarations
-import { canRetryWorkflow } from './workflowBoard.mjs';
+import { canRetryWorkflow, workflowPill } from './workflowBoard.mjs';
+// @ts-expect-error pure helper ships no type declarations
+import { workflowDetailMatches, hasValidSessionTarget } from './workflowDetail.mjs';
 
 export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string }) {
   const tab = useUi((s) => s.tab);
@@ -69,6 +73,8 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
   const [kbNotes, setKbNotes] = useState<KbNoteRow[]>([]);
   useEffect(() => {
     let alive = true;
+    setBriefRows({});
+    setKbNotes([]);
     void (async () => {
       try {
         const m = await getMetrics(pid);
@@ -103,9 +109,8 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
     if (sid) void useProjection.getState().loadTask(sid);
   }, [sid]);
 
-  const [detailSummary, setDetailSummary] = useState<{ cardId: string; workflow: WorkflowSummary | null } | null>(null);
-  const [wfDetail, setWfDetail] = useState<WorkflowRunDetail | null>(null);
-  const [wfError, setWfError] = useState('');
+  const [detailSummary, setDetailSummary] = useState<{ pid: string; cardId: string; workflow: WorkflowSummary | null; settled: boolean } | null>(null);
+  const [wfState, setWfState] = useState<{ runId: string; detail: WorkflowRunDetail | null; loading: boolean; error: string } | null>(null);
   const [wfReload, setWfReload] = useState(0);
   const [retryCardId, setRetryCardId] = useState<string | null>(null);
 
@@ -113,30 +118,79 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
   // replace the projected card with one that does not carry workflow metadata.
   useEffect(() => {
     let alive = true;
+    setDetailSummary((prev) => {
+      if (!prev || prev.pid !== pid || prev.cardId !== cardId) return null;
+      return { ...prev, settled: false };
+    });
     void getCard(cardId).then((detail) => {
-      if (alive) setDetailSummary({ cardId, workflow: detail.workflow ?? null });
-    }).catch(() => { /* Keep the projection fallback. */ });
+      if (!alive) return;
+      if (detail.id !== cardId || (detail.project_id && detail.project_id !== pid)) return;
+      setDetailSummary({ pid, cardId, workflow: detail.workflow ?? null, settled: true });
+    }).catch(() => {
+      if (alive) setDetailSummary((prev) => (
+        prev && prev.pid === pid && prev.cardId === cardId
+          ? { ...prev, settled: true }
+          : { pid, cardId, workflow: null, settled: true }
+      ));
+    });
     return () => { alive = false; };
   }, [pid, cardId, wfReload]);
-  const wfSummary = detailSummary?.cardId === cardId ? detailSummary.workflow : (card?.workflow ?? null);
+  const summaryForCard = detailSummary?.pid === pid && detailSummary.cardId === cardId ? detailSummary : null;
+  const wfSummary = summaryForCard?.settled
+    ? (summaryForCard.workflow ?? card?.workflow ?? null)
+    : (card?.workflow ?? null);
+  const wfSummarySettled = summaryForCard?.settled ?? false;
+  const wfRunId = wfSummary?.run_id ?? '';
   useEffect(() => {
-    if (!wfSummary?.run_id) { setWfDetail(null); setWfError(''); return; }
+    if (!wfRunId) { setWfState(null); return; }
     let alive = true;
+    setWfState({ runId: wfRunId, detail: null, loading: true, error: '' });
     const load = () => {
-      getWorkflow(wfSummary.run_id)
-        .then((d) => { if (alive) { setWfDetail(d); setWfError(''); } })
-        .catch((e) => { if (alive) setWfError(e instanceof Error ? e.message : String(e)); });
+      getWorkflow(wfRunId)
+        .then((d) => {
+          if (!alive) return;
+          if (!workflowDetailMatches(d, { runId: wfRunId, cardId, projectId: pid })) {
+            setWfState({ runId: wfRunId, detail: null, loading: false, error: 'Workflow detail does not match this card.' });
+            return;
+          }
+          setWfState({ runId: wfRunId, detail: d, loading: false, error: '' });
+        })
+        .catch((e) => {
+          if (!alive) return;
+          const message = e instanceof Error ? e.message : String(e);
+          setWfState((prev) => (
+            prev && prev.runId === wfRunId
+              ? { ...prev, loading: false, error: message }
+              : { runId: wfRunId, detail: null, loading: false, error: message }
+          ));
+        });
     };
     load();
     // Poll while the drawer is open: the run progresses in the background (driver-driven).
     const timer = window.setInterval(load, 5000);
     return () => { alive = false; window.clearInterval(timer); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [wfSummary?.run_id, wfReload]);
+  }, [pid, cardId, wfRunId, wfReload]);
+  const wfForRun = wfState && wfState.runId === wfRunId ? wfState : null;
+  const wfSummaryReloading = Boolean(summaryForCard && !summaryForCard.settled);
+  const wfDetail = wfSummaryReloading ? null : (wfForRun?.detail ?? null);
+  const wfError = wfSummaryReloading ? '' : (wfForRun?.error ?? '');
+  const wfLoading = Boolean(wfRunId) && (wfSummaryReloading || !wfForRun || wfForRun.loading);
 
   const setTab = (t: DrawerTab) => {
     useUi.getState().setRoute({ tab: t });
     writeHash(pid, useUi.getState().view, cardId, t);
+  };
+  const onTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
+    let next: number | null = null;
+    if (e.key === 'ArrowRight') next = (index + 1) % TABS.length;
+    else if (e.key === 'ArrowLeft') next = (index - 1 + TABS.length) % TABS.length;
+    else if (e.key === 'Home') next = 0;
+    else if (e.key === 'End') next = TABS.length - 1;
+    if (next === null) return;
+    e.preventDefault();
+    setTab(TABS[next].id);
+    const buttons = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[next]?.focus();
   };
   const close = () => {
     useUi.getState().closeDetail();
@@ -154,15 +208,28 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
   const [cInput, setCInput] = useState('');
 
   useEffect(() => {
-    if (paneRef.current) paneRef.current.scrollTop = paneRef.current.scrollHeight;
-  }, [tab, task?.activities.length, execUsage, stream]);
+    const pane = paneRef.current;
+    if (!pane) return;
+    const workflowView = Boolean(wfSummary) || card?.kind === 'workflow';
+    // Workflow tabs are read-only evidence lists: start at the top when switching
+    // tabs/cards instead of inheriting the DSH log's tail-follow scroll.
+    pane.scrollTop = workflowView ? 0 : pane.scrollHeight;
+  }, [tab, task?.activities.length, execUsage, stream, card?.kind, wfSummary?.run_id, cardId]);
 
   if (!card) return <aside id="drawer" />;
-  const st = task ? effectiveStatus(task) : 'Pending';
-  const locked = st === 'Running' || st === 'Waiting';
+  const workflowMode = Boolean(wfSummary) || card.kind === 'workflow';
+  const wfStatusRaw = wfDetail?.status ?? wfSummary?.status ?? '';
+  const wfStageRaw = wfDetail?.stage ?? wfSummary?.stage ?? '';
+  const wfPill = workflowPill(wfStatusRaw) as { status: PillStatus; label: string };
+  const wfCanRetry = Boolean(wfSummary) && canRetryWorkflow(wfStatusRaw, wfStageRaw);
+  const wfTasks = wfDetail?.tasks ?? wfSummary?.tasks ?? [];
+  const wfPaneLoading = wfLoading || (workflowMode && !wfSummary && !wfSummarySettled);
+  const st = workflowMode ? 'Pending' : (task ? effectiveStatus(task) : 'Pending');
+  const locked = !workflowMode && (st === 'Running' || st === 'Waiting');
   const unmet = cardUnmet(card, allCards);   // §2.1 scheduling gate: waiting on upstream (also counts when the card has no executions)
   const comments = task?.comments || [];
   const online = conn === 'online';
+  const canOpenTaskSession = !workflowMode && hasValidSessionTarget(card, sid);
 
   const jump = (cid: string) => {
     useUi.getState().setRoute({ openId: cid, tab: 'comments' });
@@ -238,6 +305,23 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
   };
 
   const renderPane = () => {
+    if (workflowMode) {
+      return (
+        <WorkflowDetailPane
+          tab={tab}
+          card={card}
+          projectId={pid}
+          cardId={cardId}
+          summary={wfSummary}
+          runDetail={wfDetail}
+          loading={wfPaneLoading}
+          error={wfError}
+          online={online}
+          canRetry={wfCanRetry}
+          onRetry={() => setRetryCardId(cardId)}
+        />
+      );
+    }
     if (tab === 'comments') return renderComments();
     if (tab === 'brief') {
       // Brief = the actual assembly snapshot (metrics.brief_snapshot: the KB hit list at execution start)
@@ -356,13 +440,24 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
       <div className="drawer-head">
         <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
           <h2 style={{ flex: 1, minWidth: 0 }}>{card.title || cardId.slice(0, 16)}</h2>
-          <Button mini variant="ghost" onClick={() => openSession(pid, sid, useUi.getState().view, cardId)} title="Open the full-screen session (you can keep chatting)">↗ Open session</Button>
+          {canOpenTaskSession ? (
+            <Button mini variant="ghost" onClick={() => openSession(pid, sid, useUi.getState().view, cardId)} title="Open the full-screen session (you can keep chatting)">↗ Open session</Button>
+          ) : null}
           <Button variant="icon" onClick={close} title="Close (Esc)" aria-label="Close">
             <Icon name="x" size="sm" />
           </Button>
         </div>
         <div className="drawer-meta">
-          <StatusPill status={st as TaskState['status']} />
+          {workflowMode ? (
+            wfStatusRaw ? (
+              <StatusPill status={wfPill.status} label={wfPill.label} />
+            ) : (
+              <span className="pill pill-Waiting">Loading workflow…</span>
+            )
+          ) : (
+            <StatusPill status={st as TaskState['status']} />
+          )}
+          {workflowMode ? <span className="tag">⚙ FlowKit workflow</span> : null}
           {card.milestone ? <span className="milestone-chip">{card.milestone}</span> : null}
           {task?.preset ? (
             <span className="preset-chip" title={`${MODE_LABEL[task.preset.mode as keyof typeof MODE_LABEL] ?? task.preset.mode} × ${SETTING_LABEL[task.preset.setting as keyof typeof SETTING_LABEL] ?? task.preset.setting} × ${APPROVAL_LABEL[task.preset.approval as keyof typeof APPROVAL_LABEL] ?? task.preset.approval} · sandbox ${SANDBOX_LABEL[task.preset.sandbox as keyof typeof SANDBOX_LABEL] ?? task.preset.sandbox}`}>
@@ -376,14 +471,18 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
           {task?.worktree ? <span className="tag" title={task.worktree.path}>Isolated · {task.worktree.branch}</span> : null}
           {task?.local_workspace ? <span className="tag" title={task.local_workspace.path}>Local · no sandbox</span> : null}
           {task?.waiting ? <span className="waiting-chip">⏸ Awaiting approval: {waitingLabel(task.waiting.kind)}</span> : null}
-          {st === 'Running' ? <Button mini variant="ghost" onClick={cancel} disabled={!online}>⏹ Stop</Button> : null}
-          <Button mini variant="ghost" onClick={fork} disabled={!online || unmet.length > 0} title={unmet.length ? 'Waiting on upstream: dependencies unfinished, cannot start' : 'Derive a new execution generation from the current execution (keeps the original event stream)'}>⑂ fork</Button>
-          <Button mini variant="ghost" onClick={calibrate} disabled={!online || localMode} title={localMode ? 'Requirement calibration is unavailable in local directory mode' : "D1.7: AI explores and proposes acceptance criteria → you confirm → written back to the card's acceptance criteria automatically"}>🔬 Calibrate requirement</Button>
+          {!workflowMode && st === 'Running' ? <Button mini variant="ghost" onClick={cancel} disabled={!online}>⏹ Stop</Button> : null}
+          {!workflowMode ? (
+            <>
+              <Button mini variant="ghost" onClick={fork} disabled={!online || unmet.length > 0} title={unmet.length ? 'Waiting on upstream: dependencies unfinished, cannot start' : 'Derive a new execution generation from the current execution (keeps the original event stream)'}>⑂ fork</Button>
+              <Button mini variant="ghost" onClick={calibrate} disabled={!online || localMode} title={localMode ? 'Requirement calibration is unavailable in local directory mode' : "D1.7: AI explores and proposes acceptance criteria → you confirm → written back to the card's acceptance criteria automatically"}>🔬 Calibrate requirement</Button>
+            </>
+          ) : null}
         </div>
       </div>
 
       {/* Latest safe failure summary near the header; full timeline lives in the Log tab */}
-      <SessionLogFailure diagnostics={task?.diagnostics} />
+      {!workflowMode ? <SessionLogFailure diagnostics={task?.diagnostics} /> : null}
 
       {/* Acceptance criteria (requirement contract, D1.7): written back after calibration is confirmed; delivery-tier executions are accepted against it on completion */}
       {card.criteria ? (
@@ -399,29 +498,31 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
         <div className="workflow-panel" style={{ border: '1px solid var(--line2)', borderRadius: 8, padding: '8px 10px', margin: '8px 0', fontSize: 12 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <strong>⚙ FlowKit workflow</strong>
-            <span className="tag">{wfDetail?.status ?? wfSummary.status}</span>
-            <span className="tag">stage · {wfDetail?.stage ?? wfSummary.stage}</span>
-            {!WF_TERMINAL.has(wfDetail?.status ?? wfSummary.status) ? (
+            <span className="tag">{wfStatusRaw || 'unknown'}</span>
+            <span className="tag">stage · {wfStageRaw || '—'}</span>
+            {!WF_TERMINAL.has(wfStatusRaw) ? (
               <Button mini variant="ghost" onClick={cancelWorkflowRun} disabled={!online} title="Cancel the FlowKit run (FlowKit marks cancelled first; late work is fenced)">⏹ Cancel workflow</Button>
             ) : null}
-            {canRetryWorkflow(wfDetail?.status ?? wfSummary.status, wfDetail?.stage ?? wfSummary.stage) ? (
+            {wfCanRetry ? (
               <Button mini variant="ghost" onClick={() => setRetryCardId(cardId)} disabled={!online} title="Start a new run for this card with an editable requirement">↻ Retry workflow</Button>
             ) : null}
           </div>
           {wfError ? <div style={{ color: 'var(--yellow)', marginTop: 4 }}>Workflow detail unavailable: {wfError}</div> : null}
-          {(wfDetail?.tasks?.length ?? 0) > 0 ? (
+          {wfTasks.length > 0 ? (
             <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
-              {wfDetail!.tasks!.slice(0, 12).map((t, i) => (
+              {wfTasks.slice(0, 12).map((t, i) => (
                 <li key={t.id ?? i} style={{ margin: '2px 0' }}>
                   <code>{t.id ?? `task-${i + 1}`}</code>
                   {t.agent ? <span style={{ color: 'var(--text3)' }}> · {t.agent}</span> : null}
                   {t.status ? <span className="tag" style={{ marginLeft: 6 }}>{t.status}</span> : null}
                 </li>
               ))}
-              {(wfDetail!.tasks!.length ?? 0) > 12 ? (
-                <li style={{ color: 'var(--text3)' }}>… {wfDetail!.tasks!.length - 12} more</li>
+              {wfTasks.length > 12 ? (
+                <li style={{ color: 'var(--text3)' }}>… {wfTasks.length - 12} more</li>
               ) : null}
             </ul>
+          ) : wfPaneLoading ? (
+            <div style={{ color: 'var(--text3)', marginTop: 4 }} role="status">Loading workflow run…</div>
           ) : (
             <div style={{ color: 'var(--text3)', marginTop: 4 }}>No branch tasks yet (triage → assess → plan run first).</div>
           )}
@@ -531,15 +632,36 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
         </div>
       ) : null}
 
-      <div className="tabs">
-        {TABS.map((t) => (
-          <div key={t.id} className={'tab' + (tab === t.id ? ' active' : '')} data-tab={t.id} onClick={() => setTab(t.id)}>
-            {t.label}
-          </div>
-        ))}
+      <div className="tabs" role="tablist" aria-label="Detail sections">
+        {TABS.map((t, index) => {
+          const active = tab === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              role="tab"
+              id={`drawer-tab-${t.id}`}
+              aria-selected={active}
+              aria-controls="drawer-tabpanel"
+              tabIndex={active ? 0 : -1}
+              className={'tab' + (active ? ' active' : '')}
+              data-tab={t.id}
+              onClick={() => setTab(t.id)}
+              onKeyDown={(e) => onTabKeyDown(e, index)}
+            >
+              {t.label}
+            </button>
+          );
+        })}
       </div>
-      <div className="tabpane" ref={paneRef}>{renderPane()}</div>
-      {tab === 'comments' ? (
+      <div
+        className="tabpane"
+        id="drawer-tabpanel"
+        role="tabpanel"
+        aria-labelledby={`drawer-tab-${tab}`}
+        ref={paneRef}
+      >{renderPane()}</div>
+      {tab === 'comments' && !workflowMode ? (
         <div className="replybar">
           <textarea
             value={cInput}
