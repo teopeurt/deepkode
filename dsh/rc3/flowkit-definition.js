@@ -1,21 +1,37 @@
-// Pinned FlowKit workflow definition (Spec §4) and its handler registry version.
-// The workflow service sends FLOWKIT_DEFINITION_JSON unchanged on the wire;
-// FLOWKIT_DEFINITION is a frozen read-only copy for checks and never mutated.
+// Pinned FlowKit workflow template and its handler registry version.
+// The JSON file is the PORTABLE FlowKit definition (stages/actions/SLA).
+// FLOWKIT_DEFINITION is the complete editable Deepkode template: that portable
+// graph plus host activities (prompts/task types/model/limits) and declarative
+// rules. compileWorkflowDefinition() strips activities/rules before startKernel
+// so the generic executor only ever sees the portable definition.
 //
-// The definition is also an editable template (dsh/rc3/deepkode-flowkit.js
-// getDefinition/saveDefinition/resetDefinition + /api/workflow-definition):
-// validateWorkflowDefinition guards what may be persisted, and
-// sanitizeWorkflowLayout reduces a saved canvas layout to node-id → finite x/y.
-// Edits apply to NEW runs only — every run pins the definition JSON it started
-// with (startWorkflow sends the active stored JSON, falling back to the pinned
-// default below, whose JSON is exactly Spec §4).
+// The template is editable (dsh/rc3/deepkode-flowkit.js getDefinition/saveDefinition/
+// resetDefinition + /api/workflow-definition): validateWorkflowDefinition guards
+// what may be persisted, and sanitizeWorkflowLayout reduces a saved canvas
+// layout to node-id → finite x/y. Edits apply to NEW runs only — every run pins
+// the COMPLETE authored template in workflow_runs.context_json at start.
 import { readFileSync } from 'node:fs';
+import {
+  DEFAULT_WORKFLOW_ACTIVITIES,
+  DEFAULT_WORKFLOW_RULES,
+  compileWorkflowDefinition,
+  validateWorkflowActivityRules,
+} from './flowkit-template.js';
 
-export const FLOWKIT_DEFINITION_JSON = readFileSync(
+export { compileWorkflowDefinition };
+export const FLOWKIT_PORTABLE_DEFINITION_JSON = readFileSync(
   new URL('./workflows/deepkode-engineering.flow.json', import.meta.url),
   'utf8',
 );
-export const FLOWKIT_DEFINITION = Object.freeze(JSON.parse(FLOWKIT_DEFINITION_JSON));
+/** Portable FlowKit definition JSON sent to the executor (no host-owned prompts). */
+export const FLOWKIT_DEFINITION_JSON = FLOWKIT_PORTABLE_DEFINITION_JSON;
+export const FLOWKIT_PORTABLE_DEFINITION = Object.freeze(JSON.parse(FLOWKIT_DEFINITION_JSON));
+/** Complete editable Deepkode template: portable graph + host activities/rules. */
+export const FLOWKIT_DEFINITION = Object.freeze({
+  ...JSON.parse(FLOWKIT_DEFINITION_JSON),
+  activities: JSON.parse(JSON.stringify(DEFAULT_WORKFLOW_ACTIVITIES)),
+  rules: JSON.parse(JSON.stringify(DEFAULT_WORKFLOW_RULES)),
+});
 export const FLOWKIT_HANDLER_REGISTRY_VERSION = 'deepkode-v1';
 
 // ---------- Definition validation ----------
@@ -156,6 +172,7 @@ export function validateWorkflowDefinition(def) {
       }
     }
   }
+  validateWorkflowActivityRules(def);
   return def;
 }
 

@@ -34,7 +34,7 @@ import { applyRunOverlay } from './overlay.mjs';
 // @ts-expect-error pure .mjs module ships no type declarations (allowJs is off by design)
 import { sanitizeLayout } from './schema.mjs';
 import { EditDefinitionPanel } from './EditDefinitionPanel';
-import type { FlowGlobalAction } from './EditDefinitionPanel';
+import type { EditDefinitionPanelProps, FlowGlobalAction } from './EditDefinitionPanel';
 import { Button } from '../components/Button';
 
 // ---------- Graph shapes (mirror of the pure builder's contract) ----------
@@ -118,6 +118,8 @@ export interface FlowCanvasProps {
   onSaveDefinition?: (definition: unknown) => Promise<void> | void;
   onResetDefinition?: () => Promise<void> | void;
   onValidationError?: (message: string) => void;
+  /** Host-provided editor (e.g. a richer template editor); defaults to the generic JSON panel. */
+  renderEditor?: (props: EditDefinitionPanelProps) => ReactNode;
 }
 
 // ---------- Custom node components (Handles included; loop = two right-side handles) ----------
@@ -212,6 +214,7 @@ function FlowCanvasInner({
   onSaveDefinition,
   onResetDefinition,
   onValidationError,
+  renderEditor,
 }: FlowCanvasProps): ReactNode {
   const flow = useReactFlow();
   const L: Required<FlowLabels> = {
@@ -385,7 +388,7 @@ function FlowCanvasInner({
             </span>
             <Button mini variant="quiet" onClick={fitView}>{L.fit}</Button>
             {editable ? <Button mini variant="quiet" onClick={resetLayout}>{L.resetLayout}</Button> : null}
-            {editable ? <Button mini onClick={() => setEditorOpen(true)}>{L.editDefinition}</Button> : null}
+            {editable && definition != null ? <Button mini onClick={() => setEditorOpen(true)}>{L.editDefinition}</Button> : null}
           </div>
         </div>
         <div className="fk-canvas">
@@ -406,31 +409,30 @@ function FlowCanvasInner({
           </ReactFlow>
         </div>
       </div>
-      {editorOpen ? (
-        <EditDefinitionPanel
-          definition={definition}
-          labels={{
+      {editorOpen ? (() => {
+        const editorProps: EditDefinitionPanelProps = {
+          definition,
+          labels: {
             editorTitle: L.editorTitle,
             hint: L.hint,
             save: L.save,
             cancel: L.cancel,
             resetDefault: L.resetDefault,
-          }}
-          globalActions={graph.globalActions}
-          onClose={() => setEditorOpen(false)}
-          onSave={async (def) => {
+          },
+          globalActions: graph.globalActions,
+          onClose: () => setEditorOpen(false),
+          onSave: async (def) => {
             await onSaveDefinition?.(def);
-          }}
-          onReset={
-            onResetDefinition
-              ? async () => {
-                  await onResetDefinition();
-                }
-              : undefined
-          }
-          onValidationError={onValidationError}
-        />
-      ) : null}
+          },
+          onReset: onResetDefinition
+            ? async () => {
+                await onResetDefinition();
+              }
+            : undefined,
+          onValidationError,
+        };
+        return renderEditor ? renderEditor(editorProps) : <EditDefinitionPanel {...editorProps} />;
+      })() : null}
     </>
   );
 }
