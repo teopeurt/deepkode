@@ -54,6 +54,11 @@ export function boardColumns(definition, cards) {
 // Workflow run status → board pill (PillStatus vocabulary + label). Workflow cards
 // show the run's status, never the card's own task-execution status: a card can be
 // "Done" at the task level while its workflow run is Failed at triage.
+const RETRYABLE_WORKFLOW_STATUSES = new Set(['Failed', 'Cancelled', 'Terminated']);
+
+export const canRetryWorkflow = (status, stage) =>
+  RETRYABLE_WORKFLOW_STATUSES.has(status) || (status === 'Completed' && stage === 'failed');
+
 export function workflowPill(status) {
   const raw = typeof status === 'string' ? status.trim() : '';
   const s = raw.toLowerCase();

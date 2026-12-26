@@ -34,8 +34,8 @@ const TABS: { id: DrawerTab; label: string }[] = [
 /** FlowKit terminal statuses (mirrors TERMINAL_STATUSES in dsh/rc3/deepkode-flowkit.js). */
 const WF_TERMINAL = new Set(['Completed', 'Failed', 'Cancelled', 'Terminated']);
 
-/** Terminal workflow states that can be retried with an editable requirement. */
-const WF_RETRYABLE = new Set(['Failed', 'Cancelled', 'Terminated']);
+// @ts-expect-error pure board module ships no type declarations
+import { canRetryWorkflow } from './workflowBoard.mjs';
 
 export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string }) {
   const tab = useUi((s) => s.tab);
@@ -394,7 +394,7 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
             {!WF_TERMINAL.has(wfDetail?.status ?? wfSummary.status) ? (
               <Button mini variant="ghost" onClick={cancelWorkflowRun} disabled={!online} title="Cancel the FlowKit run (FlowKit marks cancelled first; late work is fenced)">⏹ Cancel workflow</Button>
             ) : null}
-            {WF_RETRYABLE.has(wfDetail?.status ?? wfSummary.status) ? (
+            {canRetryWorkflow(wfDetail?.status ?? wfSummary.status, wfDetail?.stage ?? wfSummary.stage) ? (
               <Button mini variant="ghost" onClick={() => setRetryOpen(true)} disabled={!online} title="Start a new run for this card with an editable requirement">↻ Retry workflow</Button>
             ) : null}
           </div>

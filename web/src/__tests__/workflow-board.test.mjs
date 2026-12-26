@@ -2,7 +2,14 @@
 // Run: cd deepkode-flowkit/web && mise exec -- node --test src/__tests__/workflow-board.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boardColumns, workflowPill } from '../views/workflowBoard.mjs';
+import { boardColumns, canRetryWorkflow, workflowPill } from '../views/workflowBoard.mjs';
+
+test('a completed lifecycle ending in failed is retryable, but success and active runs are not', () => {
+  assert.equal(canRetryWorkflow('Completed', 'failed'), true);
+  assert.equal(canRetryWorkflow('Failed', 'triage'), true);
+  assert.equal(canRetryWorkflow('Completed', 'done'), false);
+  assert.equal(canRetryWorkflow('Running', 'failed'), false);
+});
 
 const definition = (stageIds) => ({ stages: Object.fromEntries(stageIds.map((id) => [id, {}])) });
 const card = (id, extra = {}) => ({ id, title: id, executions: {}, ...extra });
