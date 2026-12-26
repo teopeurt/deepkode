@@ -6,7 +6,7 @@
 // offset time; tool rows merge call+result (name / success / argument details / duration); a cost block + streaming tail at the bottom.
 import { useEffect, useRef, useState } from 'react';
 import { useUi, writeHash, openSession, type DrawerTab } from '../store/ui';
-import { listApprovals, decideApproval, getMetrics, getWorkflow, MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL, type WorkflowRunDetail } from '../api/client';
+import { listApprovals, decideApproval, getMetrics, getCard, getWorkflow, MODE_LABEL, SETTING_LABEL, APPROVAL_LABEL, SANDBOX_LABEL, type WorkflowRunDetail, type WorkflowSummary } from '../api/client';
 import {
   useProjection, effectiveStatus, cardStatus, cardUnmet, waitingLabel, fmtTime,
   latestExecution, executionList,
@@ -103,12 +103,22 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
     if (sid) void useProjection.getState().loadTask(sid);
   }, [sid]);
 
-  // FlowKit workflow panel state (plan Task 7): card.workflow is set when a run is linked (GET /api/cards/:id).
-  const wfSummary = card?.workflow ?? null;
+  const [detailSummary, setDetailSummary] = useState<{ cardId: string; workflow: WorkflowSummary | null } | null>(null);
   const [wfDetail, setWfDetail] = useState<WorkflowRunDetail | null>(null);
   const [wfError, setWfError] = useState('');
   const [wfReload, setWfReload] = useState(0);
-  const [retryOpen, setRetryOpen] = useState(false);
+  const [retryCardId, setRetryCardId] = useState<string | null>(null);
+
+  // Keep the REST workflow summary separate: lightweight project refreshes can
+  // replace the projected card with one that does not carry workflow metadata.
+  useEffect(() => {
+    let alive = true;
+    void getCard(cardId).then((detail) => {
+      if (alive) setDetailSummary({ cardId, workflow: detail.workflow ?? null });
+    }).catch(() => { /* Keep the projection fallback. */ });
+    return () => { alive = false; };
+  }, [pid, cardId, wfReload]);
+  const wfSummary = detailSummary?.cardId === cardId ? detailSummary.workflow : (card?.workflow ?? null);
   useEffect(() => {
     if (!wfSummary?.run_id) { setWfDetail(null); setWfError(''); return; }
     let alive = true;
@@ -395,7 +405,7 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
               <Button mini variant="ghost" onClick={cancelWorkflowRun} disabled={!online} title="Cancel the FlowKit run (FlowKit marks cancelled first; late work is fenced)">⏹ Cancel workflow</Button>
             ) : null}
             {canRetryWorkflow(wfDetail?.status ?? wfSummary.status, wfDetail?.stage ?? wfSummary.stage) ? (
-              <Button mini variant="ghost" onClick={() => setRetryOpen(true)} disabled={!online} title="Start a new run for this card with an editable requirement">↻ Retry workflow</Button>
+              <Button mini variant="ghost" onClick={() => setRetryCardId(cardId)} disabled={!online} title="Start a new run for this card with an editable requirement">↻ Retry workflow</Button>
             ) : null}
           </div>
           {wfError ? <div style={{ color: 'var(--yellow)', marginTop: 4 }}>Workflow detail unavailable: {wfError}</div> : null}
@@ -554,8 +564,8 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
     </aside>
     <RetryWorkflowModal
       pid={pid}
-      card={retryOpen ? { id: cardId, title: card.title, description: card.description ?? '' } : null}
-      onClose={() => setRetryOpen(false)}
+      cardId={retryCardId === cardId ? retryCardId : null}
+      onClose={() => { setRetryCardId(null); setWfReload((n) => n + 1); }}
     />
     </>
   );

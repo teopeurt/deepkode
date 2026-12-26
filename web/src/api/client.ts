@@ -66,6 +66,7 @@ export interface CardDetail {
   created_at?: number;
   execution_count: number;
   project_id?: string;
+  workflow?: WorkflowSummary | null;
   executions: Record<string, TaskState>;
   exec_order?: string[];
 }
