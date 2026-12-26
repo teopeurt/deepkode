@@ -17,6 +17,12 @@
 const ALLOWED_TASK_AGENTS = new Set(['coder', 'tester'])
 const MAX_PLAN_TASKS = 8
 import { normalizeObservedChanges } from './flowkit-evidence.js'
+import {
+  getPath,
+  promptPolicyFor,
+  renderWorkflowPrompt,
+  resolveRunWorkflowTemplate,
+} from './flowkit-template.js'
 
 function taskList(raw) {
   if (Array.isArray(raw)) return raw
@@ -123,7 +129,6 @@ export function createScriptedActivities({ scenario = {} } = {}) {
 // ---------------------------------------------------------------------------
 
 const MAX_OUTPUT_BYTES = 65536
-const DEFAULT_MAX_ASSESS_ROUNDS = 3
 
 /** Deterministic JSON string (sorted keys) used as the retry fingerprint. */
 function stableStringify(value) {
@@ -237,10 +242,37 @@ export function createFlowkitActivities({
     }
   }
 
-  const runAgent = async ({ context, purpose, prompt, maxTurns = 1, timeoutMs, onSession }) => {
+  const templateFor = (context) => resolveRunWorkflowTemplate({
+    template: context?.workflowTemplate,
+    storage: storageSvc,
+    runId: context?.runId,
+  })
+
+  const promptVars = ({ context, project, spec, taskValues = {} }) => {
+    const subject = context?.subject ?? {}
+    const taskType = typeof spec?.taskType === 'string' && spec.taskType.trim() ? spec.taskType.trim() : 'workflow-step'
+    return {
+      taskType,
+      'card.title': subject?.title ?? '',
+      'card.description': subject?.description ?? '',
+      'project.name': project?.name ?? '',
+      workspace: subject?.workspace ?? project?.path ?? '',
+      toolPolicy: promptPolicyFor({ workspaceTask: false }),
+      ...taskValues,
+    }
+  }
+
+  const runAgent = async ({ context, purpose, prompt, spec = {}, textOnly = true, onSession }) => {
     requireRunner()
     const subject = context?.subject ?? {}
     const project = projectFor(subject.projectId)
+    const selectedModel = typeof spec?.model === 'string' && spec.model.trim().length > 0
+      ? spec.model.trim()
+      : subject.modelSelection
+    const maxTurns = Number.isInteger(spec?.maxTurns) && spec.maxTurns > 0 ? spec.maxTurns : 1
+    const timeoutMs = Number.isFinite(Number(spec?.timeoutMs)) && Number(spec.timeoutMs) > 0
+      ? Number(spec.timeoutMs)
+      : undefined
     return tasksSvc.runWorkflowAgent({
       cwd: subject.workspace ?? project?.path,
       prompt,
@@ -250,31 +282,17 @@ export function createFlowkitActivities({
       // inherit that decision instead of re-prompting mid-run.
       confirmLocal: Boolean(localMode),
       purpose,
-      modelSelection: subject.modelSelection,
+      modelSelection: selectedModel,
       maxTurns,
       timeoutMs,
-      // Only branch_task edits the workspace; every classification/planning/
-      // synthesis step is JSON-only and runs with tools restricted.
-      textOnly: purpose !== 'branch_task',
+      // Tool capability is fixed by the host handler, never by editable template:
+      // only branch_task edits the workspace; every other step is text-only.
+      textOnly,
       // Reports the session id as soon as one exists so callers can keep a
-      // cancel-abortable mapping (workflow_activity_state pending rows).
+      // cancel-abortable mapping before any agent work starts.
       onSession,
     })
   }
-
-  const workflowPrompt = ({ purpose, subject, project, lines, allowTools = false }) => [
-    'You are one step of a Deepkode engineering workflow run.',
-    `TASK TYPE: ${purpose}`,
-    subject?.title ? `Card title: ${subject.title}` : null,
-    subject?.description ? `Card description: ${subject.description}` : null,
-    project?.name ? `Project: ${project.name}` : null,
-    ...lines,
-    // Only branch_task may use tools (edits are its job); every other step is
-    // text-only and must not call tools.
-    allowTools
-      ? 'You may use the workspace tools to inspect and edit files inside the workspace; keep changes inside it.'
-      : 'Do not call tools. Respond with a single JSON object and nothing else.',
-  ].filter((line) => typeof line === 'string' && line.length > 0).join('\n')
 
   const invalidJsonEnvelope = (step, text) => ({
     ok: false,
@@ -287,21 +305,14 @@ export function createFlowkitActivities({
   const systemTriage = async ({ context }) => {
     const replayed = replay(context, 'kernel.system_step')
     if (replayed) return replayed
+    const template = templateFor(context)
+    const spec = template.activities.triage
     const subject = context?.subject ?? {}
     const project = projectFor(subject.projectId)
-    const prompt = workflowPrompt({
-      purpose: 'triage',
-      subject,
-      project,
-      lines: [
-        `Workspace: ${subject.workspace ?? project?.path ?? '(unknown)'}`,
-        'Decide whether this card can proceed to implementation.',
-        'Return {"route":"proceed","summary":"<one or two sentences>"}: route "proceed" to continue, "reject" if the request cannot be implemented.',
-      ],
-    })
+    const prompt = renderWorkflowPrompt(spec.prompt, promptVars({ context, project, spec }))
     let run
     try {
-      run = await runAgent({ context, purpose: 'triage', prompt })
+      run = await runAgent({ context, purpose: 'triage', prompt, spec, textOnly: true })
     } catch (error) {
       return fail(error)
     }
@@ -317,31 +328,27 @@ export function createFlowkitActivities({
   const systemAssess = async ({ context, input }) => {
     const replayed = replay(context, 'kernel.system_step')
     if (replayed) return replayed
+    const template = templateFor(context)
+    const spec = template.activities.assess_code
     const subject = context?.subject ?? {}
     const project = projectFor(subject.projectId)
     const round = Number(input?.entry_epoch ?? 0) + 1
-    const maxRounds = Math.max(1, Number(subject.maxAssessRounds) || DEFAULT_MAX_ASSESS_ROUNDS)
+    const maxRounds = Math.max(1, Number(spec.maxRounds) || 3)
     const priorFindings = context?.facts?.assess?.findings
-    const prompt = workflowPrompt({
-      purpose: 'assess_code',
-      subject,
+    const prompt = renderWorkflowPrompt(spec.prompt, promptVars({
+      context,
       project,
-      lines: [
-        `Workspace: ${subject.workspace ?? project?.path ?? '(unknown)'}`,
-        // assess is a pre-implementation gate and runs text-only (no tools); it must
-        // judge readiness from the request itself, not from workspace inspection or
-        // "is the work complete" (implementation only starts in the execute stage).
-        'This is a pre-implementation readiness gate: implementation has not started yet and the workspace has not been modified for this card.',
-        context?.facts?.triage?.summary ? `Triage summary: ${context.facts.triage.summary}` : null,
-        `Assessment round ${round} of at most ${maxRounds}.`,
-        priorFindings !== undefined ? `Findings from the previous round: ${JSON.stringify(priorFindings)}` : null,
-        'Decide whether this request is ready to be planned and implemented.',
-        'Return {"verdict":"proceed","findings":["..."]}: "proceed" when the request is concrete enough to plan and implement (list any assumptions in findings), "revise" with concrete, answerable findings when scope or constraints need clarification first, "block" only when the request cannot or should not be implemented at all.',
-      ],
-    })
+      spec,
+      taskValues: {
+        'facts.triage.summary': context?.facts?.triage?.summary ?? '',
+        'assess.round': round,
+        'assess.maxRounds': maxRounds,
+        'assess.priorLine': priorFindings !== undefined ? `Findings from the previous round: ${JSON.stringify(priorFindings)}` : '',
+      },
+    }))
     let run
     try {
-      run = await runAgent({ context, purpose: 'assess_code', prompt })
+      run = await runAgent({ context, purpose: 'assess_code', prompt, spec, textOnly: true })
     } catch (error) {
       return fail(error)
     }
@@ -363,13 +370,14 @@ export function createFlowkitActivities({
 
   // ---- kernel.plan ----------------------------------------------------------
 
-  const invalidPlanReason = (tasks) => {
+  const invalidPlanReason = (tasks, { agents = ['coder', 'tester'], maxTasks = MAX_PLAN_TASKS } = {}) => {
     if (tasks.length === 0) return 'invalid plan: no tasks'
-    if (tasks.length > MAX_PLAN_TASKS) return `invalid plan: more than ${MAX_PLAN_TASKS} tasks`
+    if (tasks.length > maxTasks) return `invalid plan: more than ${maxTasks} tasks`
+    const allowed = new Set(agents)
     const seen = new Set()
     for (const task of tasks) {
       if (typeof task.id !== 'string' || task.id.length === 0) return 'invalid plan: task id must be a nonempty string'
-      if (!ALLOWED_TASK_AGENTS.has(task.agent)) return `invalid plan: agent ${String(task.agent)} is not allowed`
+      if (!allowed.has(task.agent)) return `invalid plan: agent ${String(task.agent)} is not allowed`
       if (seen.has(task.id)) return `invalid plan: duplicate task id ${task.id}`
       seen.add(task.id)
     }
@@ -380,23 +388,28 @@ export function createFlowkitActivities({
     const runContext = foldInput(context, input)
     const replayed = replay(runContext, 'kernel.plan')
     if (replayed) return replayed
+    const template = templateFor(runContext)
+    const spec = template.activities.engineering.plan
+    const agents = Array.isArray(spec.agents) && spec.agents.length > 0 ? spec.agents : ['coder', 'tester']
+    const maxTasks = Number.isInteger(spec.maxTasks) && spec.maxTasks > 0 ? spec.maxTasks : MAX_PLAN_TASKS
     const subject = runContext?.subject ?? {}
     const project = projectFor(subject.projectId)
     const facts = runContext?.facts ?? {}
-    const prompt = workflowPrompt({
-      purpose: 'plan',
-      subject,
+    const findingsJson = facts?.assess?.findings !== undefined ? JSON.stringify(facts.assess.findings) : ''
+    const prompt = renderWorkflowPrompt(spec.prompt, promptVars({
+      context: runContext,
       project,
-      lines: [
-        facts?.triage?.summary ? `Triage summary: ${facts.triage.summary}` : null,
-        facts?.assess?.findings !== undefined ? `Assessment findings: ${JSON.stringify(facts.assess.findings)}` : null,
-        'Produce a short implementation plan of subagent tasks.',
-        'Return {"tasks":[{"id":"t1","agent":"coder","input":{"goal":"..."}}]}: unique nonempty ids, at most 8 tasks, agent is "coder" or "tester", and each task carries only the keys id, agent and input.',
-      ],
-    })
+      spec,
+      taskValues: {
+        'facts.triage.summary': facts?.triage?.summary ?? '',
+        'facts.assess.findingsJson': findingsJson,
+        'plan.agents': agents.map((agent) => `"${agent}"`).join(' or '),
+        'plan.maxTasks': maxTasks,
+      },
+    }))
     let run
     try {
-      run = await runAgent({ context, purpose: 'plan', prompt })
+      run = await runAgent({ context: runContext, purpose: 'plan', prompt, spec, textOnly: true })
     } catch (error) {
       return fail(error)
     }
@@ -418,7 +431,7 @@ export function createFlowkitActivities({
       agent: task?.agent,
       input: isPlainObject(task?.input) ? task.input : {},
     }))
-    const invalid = invalidPlanReason(tasks)
+    const invalid = invalidPlanReason(tasks, { agents, maxTasks })
     if (invalid) return { ok: false, error: invalid, retryable: false }
     return commit(runContext, 'kernel.plan', { tasks }, run.sid)
   }
@@ -437,26 +450,29 @@ export function createFlowkitActivities({
     // run cancel aborts the live session (spec §7); the final commit below
     // overwrites the row with the recorded output for replay.
     saveState(runContext, 'kernel.branch_task', { pending: true, session_id: null })
-    const prompt = workflowPrompt({
-      purpose: 'branch_task',
-      subject,
+    const template = templateFor(runContext)
+    const spec = template.activities.engineering.branchTask
+    const specPrompt = spec.prompts?.[input?.agent ?? 'coder'] ?? spec.prompts?.coder
+      ?? Object.values(spec.prompts ?? {})[0]
+    const prompt = renderWorkflowPrompt(specPrompt, promptVars({
+      context: runContext,
       project,
-      allowTools: true,
-      lines: [
-        `Task ${taskId ?? '(unnamed)'} (agent ${input?.agent ?? 'coder'}).`,
-        `Goal: ${goal}`,
-        subject.workspace || project?.path
-          ? `Work inside the workspace ${subject.workspace ?? project?.path}, follow its existing conventions, and keep changes minimal and focused.`
-          : null,
-        'When finished, return {"summary":"<what you did>","evidence":["<how it was verified>"]}.',
-      ],
-    })
+      spec,
+      taskValues: {
+        'task.id': taskId ?? '',
+        'task.agent': input?.agent ?? 'coder',
+        'task.goal': goal ?? '',
+        toolPolicy: promptPolicyFor({ workspaceTask: true }),
+      },
+    }))
     let run
     try {
       run = await runAgent({
         context: runContext,
         purpose: 'branch_task',
         prompt,
+        spec,
+        textOnly: false,
         onSession: (sid) => saveState(runContext, 'kernel.branch_task', { pending: true, session_id: sid }),
       })
     } catch (error) {
@@ -493,6 +509,8 @@ export function createFlowkitActivities({
     const runContext = foldInput(context, input)
     const replayed = replay(runContext, 'kernel.synthesize')
     if (replayed) return replayed
+    const template = templateFor(runContext)
+    const spec = template.activities.engineering.synthesize
     const subject = runContext?.subject ?? {}
     const project = projectFor(subject.projectId)
     const tasks = taskList(runContext?.tasks)
@@ -502,19 +520,17 @@ export function createFlowkitActivities({
       status: task?.status,
       summary: task?.summary ?? task?.output?.summary ?? '',
     }))
-    const prompt = workflowPrompt({
-      purpose: 'synthesize',
-      subject,
+    const prompt = renderWorkflowPrompt(spec.prompt, promptVars({
+      context: runContext,
       project,
-      lines: [
-        'Summarize the completed workflow for the card.',
-        `Task results: ${boundedText(JSON.stringify(summaries), 20000) || '[]'}`,
-        'Return {"summary":"<overall outcome>","evidence":["<notable result or proof>"]} and keep the JSON under 64 KiB.',
-      ],
-    })
+      spec,
+      taskValues: {
+        'task.results': boundedText(JSON.stringify(summaries), 20000) || '[]',
+      },
+    }))
     let run
     try {
-      run = await runAgent({ context, purpose: 'synthesize', prompt })
+      run = await runAgent({ context: runContext, purpose: 'synthesize', prompt, spec, textOnly: true })
     } catch (error) {
       return fail(error)
     }
@@ -538,20 +554,24 @@ export function createFlowkitActivities({
   // ---- kernel.rule (deterministic; same evaluation as the scripted handlers) --
 
   const ruleHandler = async ({ context, input }) => {
+    const template = templateFor(context)
+    const rules = template.rules
     const facts = context?.facts ?? input?.facts ?? {}
     const tasks = taskList(context?.tasks ?? input?.tasks)
     const rule = input?.rule ?? context?.rule
+    const spec = rules?.[rule]
 
     let action = null
-    if (rule === 'routeTriage') {
-      action = facts?.triage?.route ?? null
-    } else if (rule === 'routeAssess') {
-      action = facts?.assess?.verdict ?? null
-    } else if (rule === 'allTasksCompleted') {
+    if (spec?.type === 'route') {
+      const raw = getPath(facts, spec.source)
+      if (typeof raw === 'string' && Object.prototype.hasOwnProperty.call(spec.mapping ?? {}, raw)) {
+        action = spec.mapping[raw]
+      }
+    } else if (spec?.type === 'all_tasks_completed') {
       // An empty task set is not a completed plan: fail closed.
       action = tasks.length > 0 && tasks.every((task) => task?.status === 'completed')
-        ? 'complete'
-        : 'fail'
+        ? spec.success
+        : spec.failure
     }
     return { ok: true, output: { action } }
   }

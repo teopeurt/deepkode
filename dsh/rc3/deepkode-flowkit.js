@@ -36,9 +36,11 @@ import { createFlowkitActivityBridge } from './flowkit-activity-bridge.js'
 import {
   FLOWKIT_DEFINITION,
   FLOWKIT_DEFINITION_JSON,
+  compileWorkflowDefinition,
   sanitizeWorkflowLayout,
   validateWorkflowDefinition,
 } from './flowkit-definition.js'
+import { normalizeWorkflowTemplate } from './flowkit-template.js'
 import {
   MAX_ACTIVITIES,
   MAX_ARTIFACTS,
@@ -292,10 +294,11 @@ export function createFlowkitService({
     let definition
     try { definition = JSON.parse(row.definition_json) } catch { definition = null }
     if (!isStoredDefinitionUsable(definition)) return defaultEnvelope()
+    const normalized = normalizeWorkflowTemplate(definition)
     let layout
     try { layout = JSON.parse(row.layout_json ?? '{}') } catch { layout = {} }
     if (layout === null || typeof layout !== 'object' || Array.isArray(layout)) layout = {}
-    return definitionEnvelope(definition, layout, false, row.updated_at ?? null)
+    return definitionEnvelope(normalized, layout, false, row.updated_at ?? null)
   }
 
   function saveDefinition({ definition, layout } = {}) {
@@ -310,16 +313,17 @@ export function createFlowkitService({
         'WORKFLOW_DEFINITION_INVALID',
       )
     }
+    const normalized = normalizeWorkflowTemplate(definition)
     const cleanLayout = sanitizeWorkflowLayout(layout)
     if (typeof storage.upsertWorkflowDefinition !== 'function') {
       throw flowkitError('workflow definition storage is unavailable (storage has no workflow-definition methods)', 'FLOWKIT_UNAVAILABLE')
     }
     const row = storage.upsertWorkflowDefinition({
       id: FLOWKIT_DEFINITION.id,
-      definition_json: JSON.stringify(definition),
+      definition_json: JSON.stringify(normalized),
       layout_json: JSON.stringify(cleanLayout),
     })
-    return definitionEnvelope(definition, cleanLayout, false, row?.updated_at ?? null)
+    return definitionEnvelope(normalized, cleanLayout, false, row?.updated_at ?? null)
   }
 
   function resetDefinition() {
@@ -343,16 +347,32 @@ export function createFlowkitService({
     )
   }
 
-  /** The definition JSON the next started workflow is pinned to (active stored template, else Spec §4 default). */
-  function activeDefinitionJson() {
+  /** Parsed active stored template, or null when the pinned default is active. */
+  function storedTemplateObject() {
     const row = storedDefinitionRow()
-    if (row && typeof row.definition_json === 'string' && row.definition_json.length > 0) {
-      try {
-        const parsed = JSON.parse(row.definition_json)
-        if (isStoredDefinitionUsable(parsed)) return row.definition_json
-      } catch { /* corrupt row → pinned default */ }
+    if (!row || typeof row.definition_json !== 'string' || row.definition_json.length === 0) return null
+    try {
+      const parsed = JSON.parse(row.definition_json)
+      return isStoredDefinitionUsable(parsed) ? normalizeWorkflowTemplate(parsed) : null
+    } catch {
+      return null
     }
+  }
+
+  /** The definition JSON the next started workflow is pinned to.
+   * Host-owned activities/rules are stripped: FlowKit receives only the
+   * portable stage/action definition. The default keeps the exact filed JSON. */
+  function activeDefinitionJson() {
+    const parsed = storedTemplateObject()
+    if (parsed) return JSON.stringify(compileWorkflowDefinition(parsed))
     return FLOWKIT_DEFINITION_JSON
+  }
+
+  /** Full authored template (graph + activities + rules) pinned on the run row. */
+  function activeWorkflowTemplate() {
+    const parsed = storedTemplateObject()
+    if (parsed) return JSON.parse(JSON.stringify(parsed))
+    return JSON.parse(JSON.stringify(FLOWKIT_DEFINITION))
   }
 
   /** Resolve activity handlers: injected map → injected factory → dynamic import (production). */
@@ -539,6 +559,11 @@ export function createFlowkitService({
     }
 
     const runId = `wf-${randomUUID()}`
+    // Pin the COMPLETE authored template at start: FlowKit gets the compiled
+    // portable definition; Deepkode's activity handlers read the full pinned
+    // copy (prompts/task types/rules) from this row for the life of the run.
+    const workflowTemplate = activeWorkflowTemplate()
+    const definitionJson = activeDefinitionJson()
     try {
       storage.createWorkflowRun({
         run_id: runId, namespace: cfg.namespace, card_id: card.id, project_id: pid,
@@ -546,6 +571,7 @@ export function createFlowkitService({
         context_json: JSON.stringify({
           projectId: pid, cardId: card.id, title: nextTitle, description: nextDescription,
           localMode: cfg.localMode, handlerRegistryVersion: cfg.handlerRegistryVersion,
+          workflowTemplate,
         }),
       })
     } catch (error) {
@@ -584,7 +610,7 @@ export function createFlowkitService({
       runId,
       // Edits apply to future runs only: each run pins the active definition
       // JSON at start time (active stored template, else the Spec §4 default).
-      definitionJson: activeDefinitionJson(),
+      definitionJson,
       inputJson: JSON.stringify(subject),
     }).then((started) => {
       if (isStopped(runId)) return

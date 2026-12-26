@@ -1,0 +1,233 @@
+.fk-template-editor {
+  width: 480px;
+  max-width: min(480px, 90vw);
+}
+
+.fk-tpl-tabs {
+  display: flex;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.fk-tpl-tabs button {
+  flex: 1;
+  padding: var(--sp-1) var(--sp-2);
+  font-size: var(--fs-sm);
+  background: var(--surface);
+  color: var(--text2);
+  border: 0;
+  cursor: pointer;
+}
+
+.fk-tpl-tabs button.active {
+  background: var(--blue);
+  color: var(--surface);
+  font-weight: 600;
+}
+
+.fk-tpl-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  min-width: 0;
+}
+
+.fk-tpl-heading {
+  margin: var(--sp-2) 0 0;
+  font-size: var(--fs-sm);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text3);
+}
+
+.fk-tpl-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-3);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+}
+
+.fk-tpl-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.fk-tpl-card-head code,
+.fk-tpl-stagerow code {
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  color: var(--text3);
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.fk-editor-actions {
+  flex-wrap: wrap;
+}
+
+.fk-tpl-grid2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+
+.fk-tpl-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.fk-tpl-label {
+  font-size: var(--fs-xs);
+  color: var(--text2);
+  font-weight: 600;
+}
+
+.fk-tpl-hint {
+  font-size: var(--fs-xs);
+  color: var(--text3);
+  overflow-wrap: anywhere;
+}
+
+.fk-tpl-full {
+  grid-column: 1 / -1;
+}
+
+.fk-template-editor input,
+.fk-template-editor select {
+  width: 100%;
+  font-size: var(--fs-sm);
+  color: var(--text);
+  background: var(--surface2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  padding: 5px 7px;
+  min-width: 0;
+}
+
+.fk-template-editor textarea.fk-tpl-prompt {
+  flex: none;
+  min-height: 130px;
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  background: var(--surface2);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  padding: var(--sp-2);
+  resize: vertical;
+}
+
+.fk-template-editor textarea.fk-tpl-json {
+  flex: 1;
+  min-height: 360px;
+  font-family: var(--mono);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  white-space: pre;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  padding: var(--sp-2);
+  resize: vertical;
+}
+
+.fk-tpl-stages {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.fk-tpl-stagerow {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--sp-1) var(--sp-2);
+  border-left: 2px solid var(--line);
+  font-size: var(--fs-xs);
+}
+
+.fk-tpl-stage-entry,
+.fk-tpl-stage-actions {
+  color: var(--text2);
+  overflow-wrap: anywhere;
+}
+
+.fk-tpl-subhead {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text2);
+  margin-top: var(--sp-2);
+}
+
+.fk-tpl-agent {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  padding: var(--sp-2);
+  border: 1px dashed var(--line);
+  border-radius: var(--r-sm);
+}
+
+.fk-tpl-agent-head {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--sp-2);
+}
+
+.fk-tpl-agent-head .fk-tpl-field {
+  flex: 1;
+}
+
+.fk-tpl-mapping {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+}
+
+.fk-tpl-maprow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--sp-1);
+}
+
+@media (max-width: 640px) {
+  .fk-template-editor {
+    width: 100%;
+    max-width: 100%;
+    border-left: 0;
+    padding: var(--sp-2);
+  }
+
+  .fk-tpl-grid2 {
+    grid-template-columns: 1fr;
+  }
+
+  .fk-tpl-agent-head {
+    align-items: stretch;
+    flex-wrap: wrap;
+  }
+
+  .fk-tpl-maprow {
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  }
+
+  .fk-tpl-maprow button {
+    grid-column: 1 / -1;
+    justify-self: start;
+  }
+}

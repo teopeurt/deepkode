@@ -163,7 +163,11 @@ function makeHarness({ localMode = false, behaviors, maxAssessRounds = 3 } = {})
     localMode,
     handlerRegistryVersion: 'deepkode-v1',
   }
-  const context = (extra = {}) => ({ namespace: 'deepkode', runId: 'run-1', subject, ...extra })
+  const context = (extra = {}) => ({
+    namespace: 'deepkode', runId: 'run-1', subject,
+    workflowTemplate: { activities: { assess_code: { maxRounds: maxAssessRounds } } },
+    ...extra,
+  })
   return {
     dir,
     workspace,

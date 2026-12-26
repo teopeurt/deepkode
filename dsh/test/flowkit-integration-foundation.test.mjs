@@ -9,7 +9,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../deepkode-storage.js';
-import { FLOWKIT_DEFINITION, FLOWKIT_DEFINITION_JSON, FLOWKIT_HANDLER_REGISTRY_VERSION } from '../rc3/flowkit-definition.js';
+import { FLOWKIT_DEFINITION, FLOWKIT_DEFINITION_JSON, FLOWKIT_PORTABLE_DEFINITION, FLOWKIT_HANDLER_REGISTRY_VERSION } from '../rc3/flowkit-definition.js';
 import { createFlowKitClient } from '../rc3/flowkit-client.mjs';
 import { decode, encode } from '../rc3/flowkit-wire.mjs';
 import {
@@ -21,7 +21,11 @@ import {
 // ---------- 1. Pinned workflow definition (Spec §4) ----------
 test('workflow definition loads and matches Spec §4 stages/actions/rules', () => {
   assert.equal(typeof FLOWKIT_DEFINITION_JSON, 'string');
-  assert.deepEqual(FLOWKIT_DEFINITION, JSON.parse(FLOWKIT_DEFINITION_JSON));
+  assert.deepEqual(FLOWKIT_PORTABLE_DEFINITION, JSON.parse(FLOWKIT_DEFINITION_JSON));
+  assert.equal(FLOWKIT_DEFINITION.id, 'deepkode-engineering');
+  assert.deepEqual(FLOWKIT_DEFINITION.stages, FLOWKIT_PORTABLE_DEFINITION.stages);
+  assert.equal(typeof FLOWKIT_DEFINITION.activities, 'object');
+  assert.equal(typeof FLOWKIT_DEFINITION.rules, 'object');
   assert.equal(Object.isFrozen(FLOWKIT_DEFINITION), true);
   assert.equal(FLOWKIT_HANDLER_REGISTRY_VERSION, 'deepkode-v1');
 

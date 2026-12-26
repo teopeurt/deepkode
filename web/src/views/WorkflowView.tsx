@@ -16,6 +16,7 @@ import { useProjection } from '../store/projection';
 import { deepkodeFlowExtension, failureReasonOf, overlayFromRun } from './deepkodeFlowExtension.mjs';
 import { FlowCanvas } from '../flowkit-canvas/FlowCanvas';
 import type { FlowBanner, FlowCanvasProps } from '../flowkit-canvas/FlowCanvas';
+import { WorkflowTemplateEditor } from './WorkflowTemplateEditor';
 
 export function WorkflowView({ pid }: { pid: string }): ReactNode {
   const revision = useProjection((s) => s.revision);
@@ -149,6 +150,7 @@ export function WorkflowView({ pid }: { pid: string }): ReactNode {
     onSaveLayout,
     onSaveDefinition,
     onResetDefinition,
+    renderEditor: (editorProps) => <WorkflowTemplateEditor {...editorProps} />,
   };
   return <FlowCanvas {...canvasProps} />;
 }

@@ -26,6 +26,7 @@ import {
   sanitizeWorkflowLayout,
   validateWorkflowDefinition,
 } from './flowkit-definition.js'
+import { normalizeWorkflowTemplate } from './flowkit-template.js'
 
 // ---------- Execution-economics pricing (D3-7: server-ts/pricing.ts ported as-is + weekday fix) ----------
 // DeepSeek V4 peak/off-peak pricing: peak = Beijing time Mon–Fri 9:00–12:00 ∪ 14:00–18:00,
@@ -576,7 +577,7 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
             && definition.id === definitionId) {
             if (layout === null || typeof layout !== 'object' || Array.isArray(layout)) layout = {}
             return {
-              id: definitionId, definition, layout, is_default: false,
+              id: definitionId, definition: normalizeWorkflowTemplate(definition), layout, is_default: false,
               updated_at: row.updated_at ?? null, available: Boolean(flowkit?.available?.()),
             }
           }
@@ -629,10 +630,11 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
         if (typeof storage?.upsertWorkflowDefinition !== 'function') {
           return json(res, 503, { error: 'workflow definition storage is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
         }
+        const normalized = normalizeWorkflowTemplate(body.definition)
         try {
           const row = storage.upsertWorkflowDefinition({
             id: definitionId,
-            definition_json: JSON.stringify(body.definition),
+            definition_json: JSON.stringify(normalized),
             layout_json: JSON.stringify(layout),
           })
           return json(res, 200, envelopeFromRow(row))

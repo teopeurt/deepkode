@@ -22,6 +22,7 @@ import {
   validateFlowDefinitionStructure,
   validateWorkflowDefinition,
 } from '../rc3/flowkit-definition.js';
+import { normalizeWorkflowTemplate } from '../rc3/flowkit-template.js';
 
 // ---------- fixtures (same shape as flowkit-workflow.test.mjs) ----------
 
@@ -359,15 +360,16 @@ test('service saveDefinition validates, persists, and getDefinition reads it bac
   const fixture = makeService();
   try {
     const def = mutatedDefinition();
+    const expected = normalizeWorkflowTemplate(def);
     const saved = fixture.service.saveDefinition({ definition: def, layout: { triage: { x: 5, y: 6 }, bad: 'drop' } });
     assert.equal(saved.is_default, false);
     assert.equal(typeof saved.updated_at, 'number');
-    assert.deepEqual(saved.definition, def);
+    assert.deepEqual(saved.definition, expected);
     assert.deepEqual(saved.layout, { triage: { x: 5, y: 6 } });
 
     const readBack = fixture.service.getDefinition();
     assert.equal(readBack.is_default, false);
-    assert.deepEqual(readBack.definition, def);
+    assert.deepEqual(readBack.definition, expected);
     assert.deepEqual(readBack.layout, { triage: { x: 5, y: 6 } });
     assert.equal(readBack.updated_at, saved.updated_at);
 
@@ -376,7 +378,7 @@ test('service saveDefinition validates, persists, and getDefinition reads it bac
       () => fixture.service.saveDefinition({ definition: { id: 'x' } }),
       (e) => e.code === 'WORKFLOW_DEFINITION_INVALID',
     );
-    assert.deepEqual(fixture.service.getDefinition().definition, def);
+    assert.deepEqual(fixture.service.getDefinition().definition, expected);
 
     // wrong template id is rejected
     assert.throws(
@@ -480,14 +482,15 @@ test('workflow-definition HTTP routes: GET envelope, PUT save + 400, DELETE rese
 
     // PUT saves and returns the envelope
     const def = mutatedDefinition();
+    const expected = normalizeWorkflowTemplate(def);
     const saved = await callRoute(routes, 'PUT', '/api/workflow-definition', {
       definition: def,
       layout: { triage: { x: 0, y: 0 } },
     });
     assert.equal(saved.status, 200);
     assert.equal(saved.body.is_default, false);
-    assert.deepEqual(saved.body.definition, def);
-    assert.deepEqual(fixture.service.getDefinition().definition, def);
+    assert.deepEqual(saved.body.definition, expected);
+    assert.deepEqual(fixture.service.getDefinition().definition, expected);
 
     // PUT with an invalid definition → 400 WORKFLOW_DEFINITION_INVALID
     const bad = await callRoute(routes, 'PUT', '/api/workflow-definition', {
@@ -500,7 +503,7 @@ test('workflow-definition HTTP routes: GET envelope, PUT save + 400, DELETE rese
     const got2 = await callRoute(routes, 'GET', '/api/workflow-definition');
     assert.equal(got2.status, 200);
     assert.equal(got2.body.is_default, false);
-    assert.deepEqual(got2.body.definition, def);
+    assert.deepEqual(got2.body.definition, expected);
 
     // DELETE resets → default again
     const reset = await callRoute(routes, 'DELETE', '/api/workflow-definition');
