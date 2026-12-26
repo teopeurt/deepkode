@@ -66,6 +66,9 @@ function normalizeConfig(config = {}) {
     worker: pick(config.worker, process.env.DEEPKODE_FLOWKIT_WORKER) ?? 'deepkode-node',
     localMode: Boolean(config.localMode),
     clientTimeoutMs: Number(config.clientTimeoutMs ?? 60_000),
+    /** Work blocks on the sidecar for a whole branch task: keep it past the
+     * FlowKit activity timeout (30 min default) so a long task is not aborted. */
+    workTimeoutMs: Number(pick(config.workTimeoutMs, process.env.DEEPKODE_FLOWKIT_WORK_TIMEOUT_MS) ?? 1_900_000),
     /** How long the driver keeps backing off across a transient executor outage. */
     transientWindowMs: Number(config.transientWindowMs ?? 120_000),
   }
@@ -360,7 +363,10 @@ export function createFlowkitService({
       const run = status.run
       await persistSnapshot(runId, run)
       if (TERMINAL_STATUSES.has(run?.status)) return
-      const w = await guarded(runId, () => client.work({ namespace: cfg.namespace, runId, worker: cfg.worker }), outage)
+      const w = await guarded(runId, () => client.work(
+        { namespace: cfg.namespace, runId, worker: cfg.worker },
+        { timeoutMs: cfg.workTimeoutMs },
+      ), outage)
       if (isStopped(runId)) return
       if (w?.run) await persistSnapshot(runId, w.run)
       if (w?.worked) { idle = 0; continue }
@@ -411,20 +417,36 @@ export function createFlowkitService({
     }
 
     // Card + linkage: duplicate check first (linkage is authoritative), then look up the card.
+    // A card whose latest linked run is terminal may be retried: the card's
+    // editable title/requirement is updated in place and a fresh run row is
+    // appended (older run rows stay for history; latest-wins lookup).
     let card
+    let nextTitle
+    let nextDescription
     if (cardId) {
-      if (storage.getWorkflowRunByCard(cfg.namespace, cardId)) {
+      const latest = storage.getWorkflowRunByCard(cfg.namespace, cardId)
+      if (latest && !TERMINAL_STATUSES.has(latest.status)) {
         throw flowkitError(`a workflow already exists for card '${cardId}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
       }
       card = board.projection.projects?.[pid]?.cards?.[cardId]
       if (!card) throw flowkitError(`card '${cardId}' not in project '${pid}'`, 'FLOWKIT_INVALID_REQUEST')
+      nextTitle = (typeof title === 'string' && title.trim().length > 0) ? title.trim() : (card.title ?? '(untitled)')
+      nextDescription = (typeof description === 'string' && description.trim().length > 0) ? description : (card.description ?? '')
+      if (typeof nextDescription !== 'string' || nextDescription.trim().length === 0) {
+        throw flowkitError(
+          'a workflow card requires a requirement description (what should change, expected behaviour, acceptance criteria) — triage rejects a title-only card',
+          'FLOWKIT_INVALID_REQUEST',
+        )
+      }
     } else {
       const created = Date.now()
       const newId = `c-${created.toString(36)}-${randomUUID().slice(0, 4)}`
+      nextTitle = title ?? '(untitled)'
+      nextDescription = description ?? ''
       card = {
         id: newId,
-        title: title ?? '(untitled)',
-        description: description ?? '',
+        title: nextTitle,
+        description: nextDescription,
         kind: 'workflow',
         milestone: null,
         criteria: null,
@@ -440,13 +462,21 @@ export function createFlowkitService({
 
     await ensureBridge(handlers)
 
+    // Re-check right before insert so two concurrent retries cannot both append.
+    if (cardId) {
+      const latest = storage.getWorkflowRunByCard(cfg.namespace, card.id)
+      if (latest && !TERMINAL_STATUSES.has(latest.status)) {
+        throw flowkitError(`a workflow already exists for card '${card.id}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+    }
+
     const runId = `wf-${randomUUID()}`
     try {
       storage.createWorkflowRun({
         run_id: runId, namespace: cfg.namespace, card_id: card.id, project_id: pid,
         status: 'Starting', stage: 'triage', run_json: '{}',
         context_json: JSON.stringify({
-          projectId: pid, cardId: card.id, title: title ?? '', description: description ?? '',
+          projectId: pid, cardId: card.id, title: nextTitle, description: nextDescription,
           localMode: cfg.localMode, handlerRegistryVersion: cfg.handlerRegistryVersion,
         }),
       })
@@ -460,12 +490,23 @@ export function createFlowkitService({
     // startKernel + driver run in the background: the caller (HTTP handler) is
     // never blocked on triage/assessment activities. Failures after acceptance
     // land on the run as Failed and are visible via getWorkflow.
+    if (cardId) {
+      storage.upsertCard({
+        id: card.id, project_id: pid, title: nextTitle, description: nextDescription,
+        kind: card.kind ?? 'workflow', milestone: card.milestone ?? null,
+        criteria: card.criteria ?? null, deps: card.deps ?? [], budget: card.budget ?? null,
+        created_at: card.created_at ?? Date.now(),
+      })
+      card.title = nextTitle
+      card.description = nextDescription
+    }
+
     const subject = {
       projectId: pid,
       cardId: card.id,
       workspace: project.path ?? null,
-      title: title ?? '',
-      description: description ?? '',
+      title: nextTitle,
+      description: nextDescription,
       maxAssessRounds: 3,
       localMode: cfg.localMode,
       handlerRegistryVersion: cfg.handlerRegistryVersion,

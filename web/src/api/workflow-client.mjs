@@ -42,6 +42,7 @@ async function request(method, path, { body, fetchImpl, base } = {}) {
 /** POST /api/projects/:pid/workflows — start a FlowKit workflow card → 202 {card_id,run_id}. */
 export function startWorkflowRequest(pid, input, { fetchImpl, base } = {}) {
   const body = {
+    ...(input?.card_id !== undefined ? { card_id: input.card_id } : {}),
     title: input?.title,
     ...(input?.description !== undefined ? { description: input.description } : {}),
     ...(input?.confirm_local !== undefined ? { confirm_local: input.confirm_local === true } : {}),

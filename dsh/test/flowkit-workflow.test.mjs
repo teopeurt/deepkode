@@ -46,17 +46,20 @@ function makeTasks() {
  * the fallback taking over once exhausted. */
 function fakeClient(script = {}) {
   const calls = { startKernel: [], work: [], tick: [], status: [], cancel: [] };
+  const callOptions = { startKernel: [], work: [], tick: [], status: [], cancel: [] };
   let closed = false;
-  const queue = (method, fallback) => async (req) => {
+  const queue = (method, fallback) => async (req, options) => {
     calls[method].push(req);
+    callOptions[method].push(options);
     const spec = script[method];
-    if (typeof spec === 'function') return spec(req);
+    if (typeof spec === 'function') return spec(req, options);
     const next = Array.isArray(spec) ? spec.shift() : undefined;
-    if (next === undefined) return fallback(req);
-    return typeof next === 'function' ? next(req) : next;
+    if (next === undefined) return fallback(req, options);
+    return typeof next === 'function' ? next(req, options) : next;
   };
   const client = {
     calls,
+    callOptions,
     get closed() { return closed; },
     startKernel: queue('startKernel', () => ({ run: { status: 'Running', stage: 'triage' } })),
     status: queue('status', () => ({ run: { status: 'Completed', stage: 'done' } })),
@@ -259,6 +262,11 @@ test('startWorkflow drives a Running→Completed run in the background and persi
       { status: 3, work: 2, tick: 1 },
     );
     assert.deepEqual(client.calls.work.map((w) => w.worker), ['deepkode-node', 'deepkode-node']);
+    // Work blocks for the whole branch task: long per-call timeout; status/tick stay on the short default.
+    assert.ok(client.callOptions.work.length === 2);
+    assert.ok(client.callOptions.work.every((o) => o?.timeoutMs === 1_900_000));
+    assert.ok(client.callOptions.status.every((o) => o?.timeoutMs === undefined));
+    assert.ok(client.callOptions.tick.every((o) => o?.timeoutMs === undefined));
     assert.ok(client.calls.startKernel[0].definitionJson.includes('deepkode-engineering'));
     assert.equal(client.calls.startKernel[0].namespace, 'deepkode');
     assert.match(client.calls.startKernel[0].inputJson, /"projectId":"p-1"/);
@@ -276,6 +284,34 @@ test('startWorkflow drives a Running→Completed run in the background and persi
     assert.equal(fixture.bridges[0].args.socketPath, join(fixture.dir, 'activity.sock'));
     assert.equal(fixture.bridges[0].args.token, 'callback-token');
     assert.ok('kernel.system_step' in fixture.bridges[0].args.handlers);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('long work: configurable workTimeoutMs is passed and slow work is not retried as a transient outage', async () => {
+  let workCalls = 0;
+  const client = fakeClient({
+    status: [
+      { run: { status: 'Running', stage: 'execute' } },
+      { run: { status: 'Completed', stage: 'done' } },
+    ],
+    work: async () => {
+      workCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      return { run: { status: 'Running', stage: 'execute' }, worked: true };
+    },
+  });
+  const fixture = makeService({ client, config: { workTimeoutMs: 2_500_000, transientWindowMs: 5 } });
+  try {
+    const { runId } = await fixture.service.startWorkflow({
+      project: fixture.board.projection.projects['p-1'],
+      ...WORKFLOW_CARD,
+    });
+    await fixture.service.driverSettled(runId);
+    assert.equal(workCalls, 1);
+    assert.deepEqual(client.callOptions.work, [{ timeoutMs: 2_500_000 }]);
+    assert.equal(fixture.storage.getWorkflowRun(runId).status, 'Completed');
   } finally {
     await fixture.cleanup();
   }
@@ -362,7 +398,137 @@ test('a duplicate workflow for the same card/namespace returns typed WORKFLOW_AL
   }
 });
 
-// ---------- 6. local mode confirm gate ----------
+// ---------- 6. retry a terminal workflow card with an editable requirement ----------
+
+test('retry on a terminal workflow card updates the card and appends a new linked run (old rows kept)', async () => {
+  const client = fakeClient({
+    startKernel: [{ run: { status: 'Running', stage: 'triage' } }],
+    status: [{ run: { status: 'Completed', stage: 'done' } }],
+  });
+  const fixture = makeService({ client });
+  try {
+    const project = fixture.board.projection.projects['p-1'];
+    const card = {
+      id: 'c-retry', title: 'Old title', description: 'Old requirement', kind: 'workflow',
+      milestone: null, criteria: null, deps: [], created_at: 1,
+    };
+    fixture.board.ensureCard('p-1', card);
+    fixture.storage.upsertCard({
+      id: 'c-retry', project_id: 'p-1', title: 'Old title', description: 'Old requirement',
+      kind: 'workflow', milestone: null, criteria: null, deps: [], budget: null, created_at: 1,
+    });
+    fixture.storage.createWorkflowRun({
+      run_id: 'wf-old', namespace: 'deepkode', card_id: 'c-retry', project_id: 'p-1',
+      status: 'Failed', stage: 'execute', run_json: '{"status":"Failed"}', context_json: '{}',
+    });
+
+    const { runId, cardId } = await fixture.service.startWorkflow({
+      project,
+      cardId: 'c-retry',
+      title: 'New title',
+      description: '## What should change\nNew requirement',
+    });
+    assert.notEqual(runId, 'wf-old');
+    assert.equal(cardId, 'c-retry');
+
+    // Board projection + storage card updated in place.
+    assert.equal(fixture.board.projection.projects['p-1'].cards['c-retry'].title, 'New title');
+    assert.equal(fixture.board.projection.projects['p-1'].cards['c-retry'].description, '## What should change\nNew requirement');
+    const stored = fixture.storage.getCard('c-retry');
+    assert.equal(stored.title, 'New title');
+    assert.equal(stored.description, '## What should change\nNew requirement');
+
+    // New run is latest-wins; the old terminal run row is retained.
+    assert.equal(fixture.storage.getWorkflowRunByCard('deepkode', 'c-retry').run_id, runId);
+    assert.equal(fixture.storage.getWorkflowRun('wf-old').status, 'Failed');
+    assert.equal(fixture.storage.listWorkflowRuns().length, 2);
+
+    await fixture.service.driverSettled(runId);
+    assert.equal(fixture.storage.getWorkflowRun(runId).status, 'Completed');
+    const input = JSON.parse(client.calls.startKernel[0].inputJson);
+    assert.equal(input.title, 'New title');
+    assert.equal(input.description, '## What should change\nNew requirement');
+    const context = JSON.parse(fixture.storage.getWorkflowRun(runId).context_json);
+    assert.equal(context.title, 'New title');
+    assert.equal(context.description, '## What should change\nNew requirement');
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('retry is allowed for every terminal status but still rejected while a run is active', async () => {
+  for (const status of ['Completed', 'Cancelled']) {
+    const client = fakeClient({ status: [{ run: { status: 'Completed', stage: 'done' } }] });
+    const fixture = makeService({ client });
+    try {
+      const project = fixture.board.projection.projects['p-1'];
+      fixture.board.ensureCard('p-1', {
+        id: 'c-t', title: 'T', description: 'Req', kind: 'workflow', milestone: null, criteria: null, deps: [], created_at: 1,
+      });
+      fixture.storage.createWorkflowRun({
+        run_id: `wf-${status.toLowerCase()}`, namespace: 'deepkode', card_id: 'c-t', project_id: 'p-1',
+        status, stage: 'done', run_json: '{}', context_json: '{}',
+      });
+      const { runId } = await fixture.service.startWorkflow({ project, cardId: 'c-t', title: 'T2', description: 'Req2' });
+      await fixture.service.driverSettled(runId);
+      assert.equal(fixture.storage.getWorkflowRunByCard('deepkode', 'c-t').run_id, runId);
+    } finally {
+      await fixture.cleanup();
+    }
+  }
+
+  const client = fakeClient();
+  const fixture = makeService({ client });
+  try {
+    fixture.storage.createWorkflowRun({
+      run_id: 'wf-pending', namespace: 'deepkode', card_id: 'c-p', project_id: 'p-1',
+      status: 'Pending', stage: 'triage', run_json: '{}', context_json: '{}',
+    });
+    fixture.board.ensureCard('p-1', {
+      id: 'c-p', title: 'P', description: 'Req', kind: 'workflow', milestone: null, criteria: null, deps: [], created_at: 1,
+    });
+    await assert.rejects(
+      () => fixture.service.startWorkflow({
+        project: fixture.board.projection.projects['p-1'], cardId: 'c-p', title: 'P2', description: 'Req2',
+      }),
+      (error) => { assert.equal(error.code, 'WORKFLOW_ALREADY_EXISTS'); return true; },
+    );
+    assert.equal(client.calls.startKernel.length, 0);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('workflow HTTP retry: POST with card_id on a failed card returns 202 and updates the card', async () => {
+  const client = fakeClient({
+    status: [{ run: { status: 'Running', stage: 'triage' } }],
+  });
+  const fixture = makeService({ client });
+  try {
+    const board = fixture.board;
+    board.ensureCard('p-1', {
+      id: 'c-http', title: 'Old', description: 'old desc', kind: 'workflow', milestone: null, criteria: null, deps: [], created_at: 1,
+    });
+    fixture.storage.createWorkflowRun({
+      run_id: 'wf-failed', namespace: 'deepkode', card_id: 'c-http', project_id: 'p-1',
+      status: 'Failed', stage: 'execute', run_json: '{"status":"Failed"}', context_json: '{}',
+    });
+    const routes = bootApi({ board, storage: fixture.storage, tasks: fixture.tasks, flowkit: fixture.service });
+    const res = await callRoute(routes, 'POST', '/api/projects/p-1/workflows', {
+      card_id: 'c-http', title: 'Edited', description: '## What should change\nEdited requirement',
+    });
+    assert.equal(res.status, 202);
+    assert.equal(res.body.card_id, 'c-http');
+    assert.match(res.body.run_id, /^wf-/);
+    assert.notEqual(res.body.run_id, 'wf-failed');
+    assert.equal(board.projection.projects['p-1'].cards['c-http'].title, 'Edited');
+    assert.equal(fixture.storage.getCard('c-http').description, '## What should change\nEdited requirement');
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+// ---------- 6b. local mode confirm gate ----------
 
 test('local mode: without confirm_local the start is rejected before client.startKernel; with it the card preflight runs', async () => {
   const client = fakeClient({

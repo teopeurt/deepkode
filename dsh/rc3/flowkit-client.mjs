@@ -38,11 +38,12 @@ export function createFlowKitClient({ socketPath, timeoutMs = 60_000, connectImp
       return { run: parseJson(message.runJson) };
     },
 
-    async work({ namespace, runId, worker }) {
+    async work({ namespace, runId, worker }, { timeoutMs: perCallTimeoutMs } = {}) {
       const { message } = await unaryCall(
         'Work', WorkRequest,
         { namespace, runId, worker },
         WorkResponse,
+        perCallTimeoutMs,
       );
       // worked=false is the proto3 default and absent on the wire; normalize.
       return { run: parseJson(message.runJson), worked: message.worked === true };
