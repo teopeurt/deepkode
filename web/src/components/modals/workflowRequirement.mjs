@@ -111,3 +111,17 @@ export const parseWorkflowRequirement = (description) => {
   if (pre) out.what = out.what ? `${pre}\n\n${out.what}` : pre;
   return out;
 };
+
+// Both card forms append notes using this separator to the stored description.
+export const parseRetryRequirement = (description) => {
+  const raw = (description ?? '').replace(/\r\n?/g, '\n');
+  const marker = '\n\nNotes: ';
+  const boundary = raw.lastIndexOf(marker);
+  if (boundary >= 0) {
+    return { ...parseWorkflowRequirement(raw.slice(0, boundary)), notes: raw.slice(boundary + marker.length).trim() };
+  }
+  if (raw.startsWith('Notes: ')) {
+    return { ...parseWorkflowRequirement(''), notes: raw.slice('Notes: '.length).trim() };
+  }
+  return { ...parseWorkflowRequirement(raw), notes: '' };
+};

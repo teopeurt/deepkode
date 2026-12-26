@@ -7,7 +7,18 @@ import {
   composeWorkflowDescription,
   missingWorkflowRequirement,
   parseWorkflowRequirement,
+  parseRetryRequirement,
 } from '../components/modals/workflowRequirement.mjs';
+
+test('retry prefills the saved notes separately from acceptance criteria', () => {
+  const fields = { what: 'Scan', expected: 'List entries', criteria: 'Show the list', constraints: '' };
+  assert.deepEqual(parseRetryRequirement(`${composeWorkflowDescription(fields)}\n\nNotes: Keep it read-only.`), {
+    ...fields, notes: 'Keep it read-only.',
+  });
+  assert.deepEqual(parseRetryRequirement('Notes: old extra context'), {
+    what: '', expected: '', criteria: '', constraints: '', notes: 'old extra context',
+  });
+});
 
 test('workflow requirement has three required fields', () => {
   assert.deepEqual(WORKFLOW_REQUIREMENT_FIELDS.map((f) => f.key), ['what', 'expected', 'criteria']);

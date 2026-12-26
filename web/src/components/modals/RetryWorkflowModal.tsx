@@ -6,64 +6,64 @@ import { Modal } from '../Modal';
 import { Button } from '../Button';
 import { useUi } from '../../store/ui';
 import { useProjection } from '../../store/projection';
-import { startWorkflow } from '../../api/client';
+import { getCard, startWorkflow, type CardDetail } from '../../api/client';
 // @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
-import { WORKFLOW_REQUIREMENT_FIELDS, WORKFLOW_CONSTRAINTS_FIELD, composeWorkflowDescription, missingWorkflowRequirement, parseWorkflowRequirement } from './workflowRequirement.mjs';
+import { WORKFLOW_REQUIREMENT_FIELDS, WORKFLOW_CONSTRAINTS_FIELD, composeWorkflowDescription, missingWorkflowRequirement, parseRetryRequirement } from './workflowRequirement.mjs';
 
-export interface RetryWorkflowCard {
-  id: string;
-  title: string;
-  description?: string;
+type RetryDraft = Record<'title' | 'what' | 'expected' | 'criteria' | 'constraints' | 'notes', string>;
+const retryDrafts = new Map<string, RetryDraft>();
+
+type RetryModalProps = { pid: string; cardId: string | null; onClose: () => void };
+
+export function RetryWorkflowModal({ pid, cardId, onClose }: RetryModalProps) {
+  return cardId ? <LoadRetryCard key={JSON.stringify([pid, cardId])} pid={pid} cardId={cardId} onClose={onClose} /> : null;
 }
 
-export function RetryWorkflowModal({
-  pid,
-  card,
-  onClose,
-}: {
-  pid: string;
-  card: RetryWorkflowCard | null;
-  onClose: () => void;
-}) {
+function LoadRetryCard({ pid, cardId, onClose }: RetryModalProps & { cardId: string }) {
+  const [card, setCard] = useState<CardDetail | null>(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    void getCard(cardId).then((detail) => {
+      if (detail.id !== cardId || (detail.project_id && detail.project_id !== pid)) throw new Error('Card does not match this project.');
+      if (alive) setCard(detail);
+    }).catch((e) => { if (alive) setError(e instanceof Error ? e.message : String(e)); });
+    return () => { alive = false; };
+  }, [pid, cardId]);
+
+  return (
+    <Modal open onClose={onClose}>
+      <h3>Retry workflow</h3>
+      {card ? <RetryWorkflowForm pid={pid} card={card} onClose={onClose} /> : (
+        <p role={error ? 'alert' : 'status'}>{error ? `Could not load saved card details: ${error}` : 'Loading saved card details…'}</p>
+      )}
+    </Modal>
+  );
+}
+
+function RetryWorkflowForm({ pid, card, onClose }: { pid: string; card: CardDetail; onClose: () => void }) {
   const toast = useUi((s) => s.toast);
   const localMode = useProjection((s) => s.localMode);
   const projectPath = useProjection((s) => s.projects[pid]?.path ?? '');
   const [confirmedPath, setConfirmedPath] = useState('');
   const confirmLocal = Boolean(projectPath && confirmedPath === projectPath);
 
-  const [title, setTitle] = useState('');
-  const [what, setWhat] = useState('');
-  const [expected, setExpected] = useState('');
-  const [criteria, setCriteria] = useState('');
-  const [constraints, setConstraints] = useState('');
-  const [notes, setNotes] = useState('');
+  const draftKey = JSON.stringify([pid, card.id, card.workflow?.run_id]);
+  const [draft, setDraft] = useState<RetryDraft>(() => retryDrafts.get(draftKey) ?? {
+    title: card.title,
+    ...parseRetryRequirement(card.description),
+  });
+  const { title, what, expected, criteria, constraints, notes } = draft;
   const [submitError, setSubmitError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const values: Record<string, string> = { what, expected, criteria, constraints };
-  const setters: Record<string, (v: string) => void> = {
-    what: setWhat,
-    expected: setExpected,
-    criteria: setCriteria,
-    constraints: setConstraints,
+  const edit = (field: keyof RetryDraft, value: string) => {
+    const next = { ...draft, [field]: value };
+    retryDrafts.set(draftKey, next);
+    setDraft(next);
   };
-  const missing: string[] = missingWorkflowRequirement({ what, expected, criteria });
-
-  useEffect(() => {
-    if (!card) return;
-    const parsed = parseWorkflowRequirement(card.description ?? '');
-    setTitle(card.title ?? '');
-    setWhat(parsed.what ?? '');
-    setExpected(parsed.expected ?? '');
-    setCriteria(parsed.criteria ?? '');
-    setConstraints(parsed.constraints ?? '');
-    setNotes('');
-    setConfirmedPath('');
-    setSubmitError('');
-    setBusy(false);
-    // Prefill once per opened card id; later projection refreshes must not wipe edits.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [card?.id]);
+  const missing: string[] = missingWorkflowRequirement(draft);
 
   const composed = composeWorkflowDescription({ what, expected, criteria, constraints });
   const description = notes.trim()
@@ -81,12 +81,13 @@ export function RetryWorkflowModal({
         description,
         confirm_local: localMode ? confirmLocal : undefined,
       });
+      retryDrafts.delete(draftKey);
       setBusy(false);
       onClose();
       toast('Workflow retry started: the updated requirement is running in the background');
-      void useProjection.getState().loadProject(pid);
-      void useProjection.getState().loadCard(result.card_id || card.id);
-      useUi.getState().openDetail(result.card_id || card.id);
+      const projection = useProjection.getState();
+      void projection.loadProject(pid).then(() => projection.loadCard(result.card_id));
+      useUi.getState().openDetail(result.card_id);
     } catch (e) {
       setBusy(false);
       setSubmitError(e instanceof Error ? e.message : String(e));
@@ -94,24 +95,24 @@ export function RetryWorkflowModal({
   };
 
   return (
-    <Modal open={Boolean(card)} onClose={onClose}>
-      <h3>Retry workflow</h3>
+    <>
+      {!card.description?.trim() ? <p role="status">This card was created without saved requirement details. Its goal has been restored; add the missing details below before retrying.</p> : null}
       <div className="field">
         <label>Goal</label>
         <input
           autoFocus
           value={title}
-          onChange={(e) => setTitle(e.target.value)}
+          onChange={(e) => edit('title', e.target.value)}
           placeholder="Describe the requirement/defect in one sentence"
         />
       </div>
-      {WORKFLOW_REQUIREMENT_FIELDS.map((field: { key: string; label: string; placeholder: string }) => (
+      {WORKFLOW_REQUIREMENT_FIELDS.map((field: { key: 'what' | 'expected' | 'criteria'; label: string; placeholder: string }) => (
         <div className="field" key={field.key}>
           <label>{field.label}</label>
           <textarea
             rows={2}
-            value={values[field.key] ?? ''}
-            onChange={(e) => setters[field.key]?.(e.target.value)}
+            value={draft[field.key]}
+            onChange={(e) => edit(field.key, e.target.value)}
             placeholder={field.placeholder}
           />
         </div>
@@ -121,7 +122,7 @@ export function RetryWorkflowModal({
         <textarea
           rows={2}
           value={constraints}
-          onChange={(e) => setConstraints(e.target.value)}
+          onChange={(e) => edit('constraints', e.target.value)}
           placeholder={WORKFLOW_CONSTRAINTS_FIELD.placeholder}
         />
       </div>
@@ -132,7 +133,7 @@ export function RetryWorkflowModal({
       ) : null}
       <div className="field">
         <label>Notes (optional · appended to the requirement)</label>
-        <textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Optional" />
+        <textarea rows={2} value={notes} onChange={(e) => edit('notes', e.target.value)} placeholder="Optional" />
       </div>
       {localMode ? (
         <div className="field">
@@ -150,9 +151,9 @@ export function RetryWorkflowModal({
         </div>
       ) : null}
       <div className="modal-actions">
-        <Button variant="quiet" onClick={onClose}>Cancel</Button>
+        <Button variant="quiet" disabled={busy} onClick={onClose}>Close</Button>
         <Button variant="primary" disabled={!canSubmit} onClick={submit}>Retry workflow</Button>
       </div>
-    </Modal>
+    </>
   );
 }

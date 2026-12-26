@@ -44,7 +44,7 @@ export function BoardView({ pid }: { pid: string }) {
   const [defLoading, setDefLoading] = useState(true);
   const [milestoneFilter, setMilestoneFilter] = useState<string | null>(null);
   const [wfById, setWfById] = useState<Record<string, api.WorkflowSummary | null>>({});
-  const [retryTarget, setRetryTarget] = useState<CardState | null>(null);
+  const [retryTarget, setRetryTarget] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -180,7 +180,7 @@ export function BoardView({ pid }: { pid: string }) {
                 let act: React.ReactNode = null;
                 if (wf) {
                   act = canRetryWorkflow(wf.status, wf.stage) ? (
-                    <button className="btn mini ghost" onClick={(e) => { e.stopPropagation(); setRetryTarget(c); }}>Retry workflow</button>
+                    <button className="btn mini ghost" onClick={(e) => { e.stopPropagation(); setRetryTarget(c.id); }}>Retry workflow</button>
                   ) : (
                     <span className="run-state">Stage from workflow run · control via card detail</span>
                   );
@@ -240,7 +240,7 @@ export function BoardView({ pid }: { pid: string }) {
     </div>
     <RetryWorkflowModal
       pid={pid}
-      card={retryTarget ? { id: retryTarget.id, title: retryTarget.title, description: retryTarget.description ?? '' } : null}
+      cardId={retryTarget}
       onClose={() => setRetryTarget(null)}
     />
     </>
