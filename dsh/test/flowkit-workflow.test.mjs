@@ -270,6 +270,7 @@ test('startWorkflow drives a Running→Completed run in the background and persi
     assert.ok(client.calls.startKernel[0].definitionJson.includes('deepkode-engineering'));
     assert.equal(client.calls.startKernel[0].namespace, 'deepkode');
     assert.match(client.calls.startKernel[0].inputJson, /"projectId":"p-1"/);
+    assert.equal(JSON.parse(client.calls.startKernel[0].inputJson).organizationId, 'p-1');
 
     const row = fixture.storage.getWorkflowRun(runId);
     assert.equal(row.status, 'Completed');
@@ -451,6 +452,8 @@ test('retry on a terminal workflow card updates the card and appends a new linke
     const context = JSON.parse(fixture.storage.getWorkflowRun(runId).context_json);
     assert.equal(context.title, 'New title');
     assert.equal(context.description, '## What should change\nNew requirement');
+    assert.equal(context.organizationId, 'p-1');
+    assert.equal(input.organizationId, 'p-1');
   } finally {
     await fixture.cleanup();
   }

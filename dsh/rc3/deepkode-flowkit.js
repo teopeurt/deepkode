@@ -29,7 +29,7 @@
 // dynamic import of ./flowkit-activities.js → createFlowkitActivities(...).
 // If no implementation is available, startWorkflow returns a typed
 // FLOWKIT_ACTIVITIES_MISSING error (no scripted production default exists).
-import { randomUUID } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { dirname, join } from 'node:path'
 import { createFlowKitClient } from './flowkit-client.mjs'
 import { createFlowkitActivityBridge } from './flowkit-activity-bridge.js'
@@ -37,6 +37,8 @@ import {
   FLOWKIT_DEFINITION,
   FLOWKIT_DEFINITION_JSON,
   compileWorkflowDefinition,
+  isHumanWorkflowAction,
+  resolveWorkflowAction,
   sanitizeWorkflowLayout,
   validateWorkflowDefinition,
 } from './flowkit-definition.js'
@@ -235,7 +237,36 @@ export function createFlowkitService({
 
   const namespace = () => cfg.namespace
   const isStopped = (runId) => serviceStopped || cancelledRuns.has(runId)
-  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+  const wakeCallbacks = new Map()
+  const wakePending = new Set()
+  const wakeRun = (runId) => {
+    const wake = wakeCallbacks.get(runId)
+    if (wake) {
+      wakeCallbacks.delete(runId)
+      wake()
+      return
+    }
+    wakePending.add(runId)
+  }
+  // Driver sleep that a reply/cancel/stop can cut short; the durable linkage
+  // row and executor snapshot remain the source of truth.
+  const delayRun = (runId, ms) => new Promise((resolve) => {
+    if (wakePending.delete(runId)) {
+      resolve()
+      return
+    }
+    let done = false
+    let timer = null
+    const finish = () => {
+      if (done) return
+      done = true
+      if (timer !== null) clearTimeout(timer)
+      if (wakeCallbacks.get(runId) === finish) wakeCallbacks.delete(runId)
+      resolve()
+    }
+    timer = setTimeout(finish, ms)
+    wakeCallbacks.set(runId, finish)
+  })
 
   /**
    * Transient classification for driver calls: typed gRPC ABORTED
@@ -375,6 +406,237 @@ export function createFlowkitService({
     return JSON.parse(JSON.stringify(FLOWKIT_DEFINITION))
   }
 
+  // ---------- Human update validation / wait identity / view ----------
+
+  const parseContext = (row) => {
+    try {
+      const parsed = JSON.parse(row?.context_json ?? '{}')
+      return isPlainObject(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+
+  const pinnedTemplate = (row) => {
+    const context = parseContext(row)
+    if (isPlainObject(context.workflowTemplate)) return normalizeWorkflowTemplate(context.workflowTemplate)
+    return normalizeWorkflowTemplate(FLOWKIT_DEFINITION)
+  }
+
+  /** Verify the persisted run -> project -> card linkage and pinned context. */
+  const linkageFor = (row) => {
+    if (!row) return { ok: false, reason: 'run' }
+    if (row.namespace !== cfg.namespace) return { ok: false, reason: 'namespace' }
+    const pid = row.project_id
+    const cid = row.card_id
+    if (typeof pid !== 'string' || pid.length === 0 || typeof cid !== 'string' || cid.length === 0) {
+      return { ok: false, reason: 'ids' }
+    }
+    const project = board.projection?.projects?.[pid]
+    if (!project) return { ok: false, reason: 'project' }
+    const card = project.cards?.[cid]
+    if (!card) return { ok: false, reason: 'card' }
+    if (card.id !== undefined && card.id !== cid) return { ok: false, reason: 'card' }
+    if (typeof storage.getCard === 'function') {
+      let storedCard = null
+      try { storedCard = storage.getCard(cid) } catch { storedCard = null }
+      if (storedCard && storedCard.project_id !== undefined && storedCard.project_id !== pid) {
+        return { ok: false, reason: 'stored-card' }
+      }
+    }
+    const context = parseContext(row)
+    if (typeof context.projectId === 'string' && context.projectId !== pid) {
+      return { ok: false, reason: 'context-project' }
+    }
+    if (typeof context.cardId === 'string' && context.cardId !== cid) {
+      return { ok: false, reason: 'context-card' }
+    }
+    if (typeof context.organizationId === 'string' && context.organizationId !== pid) {
+      return { ok: false, reason: 'context-organization' }
+    }
+    const snapshot = parseStoredRun(row)
+    const pinRunId = snapshot?.pin?.run_id
+    if (typeof pinRunId === 'string' && pinRunId !== row.run_id) {
+      return { ok: false, reason: 'pin' }
+    }
+    const input = snapshot?.input
+    if (isPlainObject(input)) {
+      if (typeof input.projectId === 'string' && input.projectId !== pid) return { ok: false, reason: 'input-project' }
+      if (typeof input.cardId === 'string' && input.cardId !== cid) return { ok: false, reason: 'input-card' }
+      if (typeof input.organizationId === 'string' && input.organizationId !== pid) {
+        return { ok: false, reason: 'input-organization' }
+      }
+    }
+    return { ok: true, project, card, context }
+  }
+
+  // Server-issued, opaque identity for one (namespace, run, revision) wait;
+  // a reply for another run or stale revision cannot reuse it.
+  const waitIdFor = (runId, revision) => {
+    const digest = createHmac('sha256', cfg.activityToken ?? '')
+      .update(`${cfg.namespace}\u0000${runId}\u0000${String(revision)}`)
+      .digest('hex')
+    return `wait-${digest.slice(0, 40)}`
+  }
+
+  const isEligibleOwnerWait = (run) => {
+    if (!isPlainObject(run) || run.status !== 'Waiting') return false
+    const kernelState = run.projections?.kernelState
+    if (!isPlainObject(kernelState)) return false
+    const phase = kernelState.phase
+    const pendingRole = kernelState.state?.pendingRole
+    return pendingRole === 'owner' && phase === 'human'
+  }
+
+  const waitIdentityFor = (row, run) => {
+    if (!cfg.activityToken || !isEligibleOwnerWait(run)) return null
+    const pinRunId = run?.pin?.run_id
+    if (typeof pinRunId === 'string' && row?.run_id && pinRunId !== row.run_id) return null
+    const linkage = linkageFor(row)
+    if (!linkage.ok) return null
+    const revision = revisionValue(run)
+    if (revision === null) return null
+    return waitIdFor(row.run_id, revision.toString())
+  }
+
+  const invalidUpdate = (message) => flowkitError(message, 'FLOWKIT_INVALID_REQUEST')
+
+  const normalizeUpdateOperationId = (value) => {
+    if (typeof value !== 'string' || value.length === 0 || value.length > 256 || !/^[\x21-\x7e]+$/.test(value)) {
+      throw invalidUpdate('update operationId must be a non-empty printable string of at most 256 characters')
+    }
+    return value
+  }
+
+  const normalizeUpdateRevision = (value) => {
+    if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) {
+      return { text: value, big: BigInt(value) }
+    }
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+      return { text: String(value), big: BigInt(value) }
+    }
+    throw invalidUpdate('update expectedRevision must be a canonical decimal string')
+  }
+
+  const normalizeUpdateAction = (value) => {
+    if (typeof value !== 'string' || value.trim().length === 0 || value.length > 200 || /[\u0000-\u001f\u007f]/.test(value)) {
+      throw invalidUpdate('update action must be a non-empty action name')
+    }
+    return value
+  }
+
+  const UPDATE_OPTION_KEYS = new Set(['operationId', 'expectedRevision', 'action', 'confirmLocal', 'waitId'])
+
+  const validateUpdateOptions = (options) => {
+    if (!isPlainObject(options)) throw invalidUpdate('update body must be a plain object')
+    for (const key of Object.keys(options)) {
+      if (!UPDATE_OPTION_KEYS.has(key)) throw invalidUpdate(`unsupported update field '${key}'`)
+    }
+    if (typeof options.waitId !== 'string' || options.waitId.length === 0 || options.waitId.length > 200
+      || /[\u0000-\u001f\u007f\s]/.test(options.waitId)) {
+      throw invalidUpdate('update waitId is required')
+    }
+    if (options.confirmLocal !== undefined && typeof options.confirmLocal !== 'boolean') {
+      throw invalidUpdate('update confirmLocal must be a boolean')
+    }
+    return {
+      operationId: normalizeUpdateOperationId(options.operationId),
+      revision: normalizeUpdateRevision(options.expectedRevision),
+      action: normalizeUpdateAction(options.action),
+      confirmLocal: options.confirmLocal === true,
+      waitId: options.waitId,
+    }
+  }
+
+  const validateUpdateAction = (template, action, snapshot, expectedRevisionBig) => {
+    const stages = isPlainObject(template?.stages) ? template.stages : {}
+    const snapshotStage = typeof snapshot?.stage === 'string' && snapshot.stage.length > 0 ? snapshot.stage : null
+    const snapshotRevision = revisionValue(snapshot)
+    const sameRevision = snapshotStage !== null
+      && snapshotRevision !== null
+      && snapshotRevision === expectedRevisionBig
+      && !TERMINAL_STATUSES.has(snapshot?.status)
+    if (sameRevision) {
+      const actionDef = resolveWorkflowAction(template, snapshotStage, action)
+      if (actionDef === null) {
+        throw invalidUpdate(
+          `update action '${action}' is not a human action of the pinned workflow definition at stage '${snapshotStage}'`,
+        )
+      }
+      if (!isHumanWorkflowAction(actionDef)) {
+        throw invalidUpdate(`update action '${action}' is not a human action of the pinned workflow definition`)
+      }
+      return
+    }
+    // Replay after the run advanced still has to name a human action from the
+    // pinned definition; the executor remains authoritative for the stage.
+    let found = false
+    let human = false
+    for (const stageName of Object.keys(stages)) {
+      const actionDef = resolveWorkflowAction(template, stageName, action)
+      if (actionDef === null) continue
+      found = true
+      if (isHumanWorkflowAction(actionDef)) { human = true; break }
+    }
+    if (!found && isPlainObject(template?.actions)
+      && Object.prototype.hasOwnProperty.call(template.actions, action)) {
+      found = true
+      human = isHumanWorkflowAction(template.actions[action])
+    }
+    if (!found || !human) {
+      throw invalidUpdate(`update action '${action}' is not a human action of the pinned workflow definition`)
+    }
+  }
+
+  const updateExecutorError = (error) => {
+    if (error && typeof error === 'object' && typeof error.code === 'string'
+      && /^(FLOWKIT_|LOCAL_|WORKFLOW_)/.test(error.code)) return error
+    const code = error?.code
+    const message = String(error?.grpcMessage ?? error?.message ?? 'workflow update failed')
+    if (typeof code !== 'number') {
+      return flowkitError(message, 'FLOWKIT_UNAVAILABLE')
+    }
+    if (code === 3) {
+      if (/cannot accept updates|terminal|run is (Completed|Failed|Cancelled|Terminated)/i.test(message)) {
+        return flowkitError(message, 'FLOWKIT_UPDATE_REJECTED')
+      }
+      return flowkitError(message, 'FLOWKIT_INVALID_REQUEST')
+    }
+    if (code === 5) return flowkitError(message, 'FLOWKIT_NOT_FOUND')
+    if (code === 6 || (code === 10 && message === 'duplicate_operation')) {
+      return flowkitError(message, 'FLOWKIT_UPDATE_CONFLICT')
+    }
+    if (code === 7 || code === 16) return flowkitError(message, 'FLOWKIT_UPDATE_FORBIDDEN')
+    if (code === 9) {
+      if (/stale|revision|conflict|expired/i.test(message)) return flowkitError(message, 'FLOWKIT_UPDATE_STALE')
+      return flowkitError(message, 'FLOWKIT_UPDATE_REJECTED')
+    }
+    if (code === 10) return flowkitError(message, 'FLOWKIT_UPDATE_STALE')
+    if (code === 14) return flowkitError(message, 'FLOWKIT_UNAVAILABLE')
+    return error instanceof Error ? error : flowkitError(message, 'FLOWKIT_UNAVAILABLE')
+  }
+
+  async function buildWorkflowView(row, run) {
+    const effective = isPlainObject(run) ? run : parseStoredRun(row)
+    const detail = await buildWorkflowDetail(row, effective)
+    const view = {
+      run_id: row.run_id,
+      card_id: row.card_id,
+      project_id: row.project_id,
+      status: effective?.status ?? row.status,
+      stage: effective?.stage ?? row.stage,
+      tasks: extractTasks(effective),
+      workflow: effective ?? {},
+      detail,
+    }
+    const waitId = waitIdentityFor(row, effective)
+    if (waitId) {
+      view.waitId = waitId
+      view.wait_id = waitId
+    }
+    return view
+  }
+
   /** Resolve activity handlers: injected map → injected factory → dynamic import (production). */
   async function resolveActivities(injectedActivities) {
     if (injectedActivities) return injectedActivities
@@ -396,14 +658,58 @@ export function createFlowkitService({
     return bridge
   }
 
-  async function persistSnapshot(runId, run) {
-    if (!run || typeof run !== 'object') return
+  const parseStoredRun = (row) => {
+    try {
+      const parsed = JSON.parse(row?.run_json ?? '{}')
+      return isPlainObject(parsed) ? parsed : {}
+    } catch {
+      return {}
+    }
+  }
+
+  const revisionValue = (run) => {
+    const value = run?.revision
+    if (typeof value === 'number') {
+      return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : null
+    }
+    if (typeof value === 'string' && /^(0|[1-9][0-9]*)$/.test(value)) {
+      try { return BigInt(value) } catch { return null }
+    }
+    return null
+  }
+
+  /**
+   * Persist a run snapshot monotonically: terminal rows never regress to a
+   * nonterminal status, and an older revision never overwrites a newer one.
+   * Returns the effective snapshot now represented by the linkage row.
+   */
+  function persistSnapshot(runId, run) {
+    if (!isPlainObject(run)) return null
     const row = storage.getWorkflowRun(runId)
+    if (!row) return run
+    const existingRun = parseStoredRun(row)
+    const existingStatus = row.status ?? existingRun.status
+    const incomingStatus = run.status ?? existingStatus ?? 'Running'
+    if (TERMINAL_STATUSES.has(existingStatus) && !TERMINAL_STATUSES.has(incomingStatus)) {
+      return existingRun
+    }
+    const incomingRevision = revisionValue(run)
+    const existingRevision = revisionValue(existingRun)
+    if (incomingRevision !== null && existingRevision !== null && incomingRevision < existingRevision) {
+      return existingRun
+    }
+    if (TERMINAL_STATUSES.has(existingStatus) && TERMINAL_STATUSES.has(incomingStatus)
+      && existingStatus !== incomingStatus
+      && incomingRevision !== null && existingRevision !== null
+      && incomingRevision <= existingRevision) {
+      return existingRun
+    }
     storage.updateWorkflowRun(runId, {
-      status: run.status ?? row?.status ?? 'Running',
-      stage: run.stage ?? row?.stage ?? '',
+      status: incomingStatus,
+      stage: run.stage ?? existingRun.stage ?? row.stage ?? '',
       run_json: JSON.stringify(run),
     })
+    return run
   }
 
   async function failRun(runId, error) {
@@ -433,7 +739,7 @@ export function createFlowkitService({
       const since = outageState.since ?? Date.now()
       if (Date.now() - since > cfg.transientWindowMs) throw error
       outageState.since = since
-      await delay(Math.min(outageState.backoff, 2000))
+      await delayRun(runId, Math.min(outageState.backoff, 2000))
       outageState.backoff *= 2
       return null
     }
@@ -448,14 +754,30 @@ export function createFlowkitService({
       if (isStopped(runId)) return
       if (!status) { idle = 0; continue }
       const run = status.run
-      await persistSnapshot(runId, run)
-      if (TERMINAL_STATUSES.has(run?.status)) return
+      const effective = persistSnapshot(runId, run) ?? run
+      if (TERMINAL_STATUSES.has(effective?.status)) return
+      // A Waiting run is a durable park, not a stalled loop: suspend the Work
+      // pump, keep SLA ticks, and never consume the idle stall budget.
+      if (effective?.status === 'Waiting') {
+        idle = 0
+        const t = await guarded(runId, () => client.tick({ namespace: cfg.namespace, runId }), outage)
+        if (isStopped(runId)) return
+        if (t?.run) {
+          const ticked = persistSnapshot(runId, t.run) ?? t.run
+          if (TERMINAL_STATUSES.has(ticked?.status)) return
+        }
+        await delayRun(runId, pollDelayMs)
+        continue
+      }
       const w = await guarded(runId, () => client.work(
         { namespace: cfg.namespace, runId, worker: cfg.worker },
         { timeoutMs: cfg.workTimeoutMs },
       ), outage)
       if (isStopped(runId)) return
-      if (w?.run) await persistSnapshot(runId, w.run)
+      if (w?.run) {
+        const workedRun = persistSnapshot(runId, w.run) ?? w.run
+        if (TERMINAL_STATUSES.has(workedRun?.status)) return
+      }
       if (w?.worked) { idle = 0; continue }
       if (!w) { idle = 0; continue }
       idle += 1
@@ -465,16 +787,21 @@ export function createFlowkitService({
       }
       const t = await guarded(runId, () => client.tick({ namespace: cfg.namespace, runId }), outage)
       if (isStopped(runId)) return
-      if (t?.run) await persistSnapshot(runId, t.run)
-      await delay(pollDelayMs)
+      if (t?.run) {
+        const ticked = persistSnapshot(runId, t.run) ?? t.run
+        if (TERMINAL_STATUSES.has(ticked?.status)) return
+      }
+      await delayRun(runId, pollDelayMs)
     }
   }
 
   function launchDriver(runId, start) {
     if (drivers.has(runId)) return drivers.get(runId)
+    wakePending.delete(runId)
     const promise = (start ? start() : Promise.resolve())
       .then(() => drive(runId))
       .catch((error) => failRun(runId, error))
+      .finally(() => { wakePending.delete(runId) })
     drivers.set(runId, promise)
     return promise
   }
@@ -569,7 +896,7 @@ export function createFlowkitService({
         run_id: runId, namespace: cfg.namespace, card_id: card.id, project_id: pid,
         status: 'Starting', stage: 'triage', run_json: '{}',
         context_json: JSON.stringify({
-          projectId: pid, cardId: card.id, title: nextTitle, description: nextDescription,
+          projectId: pid, cardId: card.id, organizationId: pid, title: nextTitle, description: nextDescription,
           localMode: cfg.localMode, handlerRegistryVersion: cfg.handlerRegistryVersion,
           workflowTemplate,
         }),
@@ -598,6 +925,7 @@ export function createFlowkitService({
     const subject = {
       projectId: pid,
       cardId: card.id,
+      organizationId: pid,
       workspace: project.path ?? null,
       title: nextTitle,
       description: nextDescription,
@@ -622,30 +950,89 @@ export function createFlowkitService({
   async function getWorkflow(runId) {
     const row = storage.getWorkflowRun(runId)
     if (!row) throw flowkitError(`workflow run '${runId}' not found`, 'FLOWKIT_NOT_FOUND')
-    let run
-    try { run = JSON.parse(row.run_json) } catch { run = {} }
+    let run = parseStoredRun(row)
     if (client) {
       try {
         const { run: live } = await client.status({ namespace: cfg.namespace, runId })
         if (live) {
-          run = live
-          await persistSnapshot(runId, live)
+          const effective = persistSnapshot(runId, live)
+          run = effective ?? live
         }
       } catch {
         // executor unavailable: fall back to the persisted snapshot
       }
     }
-    const detail = await buildWorkflowDetail(row, run)
-    return {
-      run_id: row.run_id,
-      card_id: row.card_id,
-      project_id: row.project_id,
-      status: run?.status ?? row.status,
-      stage: run?.stage ?? row.stage,
-      tasks: extractTasks(run),
-      workflow: run ?? {},
-      detail,
+    const updated = storage.getWorkflowRun(runId) ?? row
+    return buildWorkflowView(updated, run)
+  }
+
+  /**
+   * Authenticated owner human reply: derives namespace/run/project/card from
+   * trusted scope + persisted linkage, verifies the run+revision wait identity
+   * and pinned-definition action, honors local confirmation/lease preflight,
+   * then forwards the narrow Update RPC with the private activity token. The
+   * executor owns exact revision CAS and durable operation idempotency.
+   */
+  async function updateWorkflow(runId, options) {
+    assertAvailable()
+    if (typeof runId !== 'string' || runId.length === 0) {
+      throw invalidUpdate('workflow run id is required')
     }
+    const parsedOptions = validateUpdateOptions(options)
+    const row = storage.getWorkflowRun(runId)
+    if (!row || row.namespace !== cfg.namespace) {
+      throw flowkitError(`workflow run '${runId}' not found`, 'FLOWKIT_NOT_FOUND')
+    }
+    const linkage = linkageFor(row)
+    if (!linkage.ok) {
+      throw flowkitError('workflow run project/card linkage is invalid', 'FLOWKIT_LINKAGE_INVALID')
+    }
+    if (cfg.localMode) {
+      if (parsedOptions.confirmLocal !== true) {
+        throw flowkitError(
+          'Confirm editing the original local directory before replying to a workflow',
+          'LOCAL_CONFIRMATION_REQUIRED',
+        )
+      }
+      if (typeof tasks?.assertLocalCardReady !== 'function') {
+        throw flowkitError('Local workspace preflight is unavailable', 'LOCAL_OPERATION_UNAVAILABLE')
+      }
+      tasks.assertLocalCardReady({ project_id: row.project_id })
+    }
+    const expectedWaitId = waitIdFor(row.run_id, parsedOptions.revision.text)
+    if (parsedOptions.waitId !== expectedWaitId) {
+      throw flowkitError(
+        'workflow update wait identity is stale or does not match this run and revision',
+        'FLOWKIT_UPDATE_STALE',
+      )
+    }
+    const snapshot = parseStoredRun(row)
+    const template = pinnedTemplate(row)
+    validateUpdateAction(template, parsedOptions.action, snapshot, parsedOptions.revision.big)
+
+    let returnedRun
+    try {
+      const result = await client.updateKernel({
+        namespace: cfg.namespace,
+        runId: row.run_id,
+        operationId: parsedOptions.operationId,
+        expectedRevision: parsedOptions.revision.text,
+        action: parsedOptions.action,
+        projectId: row.project_id,
+        cardId: row.card_id,
+        authorization: cfg.activityToken,
+      })
+      returnedRun = result?.run
+    } catch (error) {
+      throw updateExecutorError(error)
+    }
+    if (!isPlainObject(returnedRun)) {
+      throw flowkitError('FlowKit Update returned no run snapshot', 'FLOWKIT_UNAVAILABLE')
+    }
+    const effective = persistSnapshot(row.run_id, returnedRun) ?? returnedRun
+    wakeRun(row.run_id)
+    const updated = storage.getWorkflowRun(row.run_id) ?? row
+    return buildWorkflowView(updated, effective)
   }
 
   /**
@@ -870,6 +1257,7 @@ export function createFlowkitService({
     assertAvailable()
     // Fence the driver first: an in-flight loop exits before its next call.
     cancelledRuns.add(runId)
+    wakeRun(runId)
     let run
     try {
       ({ run } = await client.cancel({ namespace: cfg.namespace, runId }))
@@ -877,7 +1265,7 @@ export function createFlowkitService({
       cancelledRuns.delete(runId)
       throw error
     }
-    if (run) await persistSnapshot(runId, run)
+    if (run) persistSnapshot(runId, run)
     else storage.updateWorkflowRun(runId, { status: 'Cancelled' })
     abortMappedSessions(runId)
     const updated = storage.getWorkflowRun(runId)
@@ -913,8 +1301,8 @@ export function createFlowkitService({
     for (const row of candidates) {
       try {
         const { run } = await client.status({ namespace: cfg.namespace, runId: row.run_id })
-        await persistSnapshot(row.run_id, run)
-        if (TERMINAL_STATUSES.has(run?.status)) continue
+        const effective = persistSnapshot(row.run_id, run) ?? run
+        if (TERMINAL_STATUSES.has(effective?.status ?? run?.status)) continue
         launchDriver(row.run_id)
         resumed += 1
       } catch (error) {
@@ -935,10 +1323,12 @@ export function createFlowkitService({
 
   async function stop() {
     serviceStopped = true
+    for (const runId of [...wakeCallbacks.keys()]) wakeRun(runId)
     // Stop drivers first, then the bridge and client; stop() removes the socket file.
     await Promise.allSettled([...drivers.values()])
     drivers.clear()
     cancelledRuns.clear()
+    wakePending.clear()
     if (bridge) {
       try { await bridge.stop() } catch (error) {
         console.warn(`[deepkode-flowkit] bridge stop failed: ${error?.message ?? error}`)
@@ -958,6 +1348,7 @@ export function createFlowkitService({
     namespace,
     startWorkflow,
     getWorkflow,
+    updateWorkflow,
     cancelWorkflow,
     resumeActiveWorkflows,
     getDefinition,

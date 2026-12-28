@@ -113,6 +113,11 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
     if (e?.code === 'FLOWKIT_NOT_FOUND') return json(res, 404, { error: e.message, code: e.code })
     if (e?.code === 'WORKFLOW_ALREADY_EXISTS') return json(res, 409, { error: e.message, code: e.code })
     if (e?.code === 'FLOWKIT_INVALID_REQUEST') return json(res, 400, { error: e.message, code: e.code })
+    if (e?.code === 'FLOWKIT_LINKAGE_INVALID') return json(res, 409, { error: e.message, code: e.code })
+    if (['FLOWKIT_UPDATE_STALE', 'FLOWKIT_UPDATE_CONFLICT', 'FLOWKIT_UPDATE_REJECTED', 'FLOWKIT_UPDATE_TERMINAL'].includes(e?.code)) {
+      return json(res, 409, { error: e.message, code: e.code })
+    }
+    if (e?.code === 'FLOWKIT_UPDATE_FORBIDDEN') return json(res, 403, { error: e.message, code: e.code })
     return localFailure(res, e)
   }
   /** Optional workflow summary for card responses (linkage row; null when no run is linked). */
@@ -534,6 +539,7 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
       const pathname = (req.url ?? '').split('?')[0]
       const runM = pathname.match(/^\/api\/workflows\/([^/]+)$/)
       const cancelM = pathname.match(/^\/api\/workflows\/([^/]+)\/cancel$/)
+      const updateM = pathname.match(/^\/api\/workflows\/([^/]+)\/update$/)
       if (runM && req.method === 'GET') {
         if (!flowkit?.available?.()) return json(res, 503, { error: 'FlowKit executor is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
         try {
@@ -547,6 +553,54 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
         try {
           await flowkit.cancelWorkflow(decodeURIComponent(cancelM[1]))
           return json(res, 200, { ok: true })
+        } catch (e) {
+          return workflowFailure(res, e)
+        }
+      }
+      // POST /api/workflows/:runId/update — owner-only human reply. The body is
+      // action-only: identity/project/card/linkage come from the trusted session
+      // scope + persisted run row; caller-supplied actor/role/facts are rejected.
+      if (updateM && req.method === 'POST') {
+        if (!flowkit?.available?.()) return json(res, 503, { error: 'FlowKit executor is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
+        let body
+        try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid body', code: 'FLOWKIT_INVALID_REQUEST' }) }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: 'invalid update body', code: 'FLOWKIT_INVALID_REQUEST' })
+        }
+        const allowed = new Set([
+          'action', 'operationId', 'operation_id', 'expectedRevision', 'expected_revision',
+          'confirm_local', 'confirmLocal', 'waitId', 'wait_id',
+        ])
+        const extra = Object.keys(body).find((key) => !allowed.has(key))
+        if (extra !== undefined) {
+          return json(res, 400, { error: `unsupported update field '${extra}'`, code: 'FLOWKIT_INVALID_REQUEST' })
+        }
+        const pickField = (camel, snake, label) => {
+          const hasCamel = Object.prototype.hasOwnProperty.call(body, camel)
+          const hasSnake = Object.prototype.hasOwnProperty.call(body, snake)
+          if (hasCamel && hasSnake && body[camel] !== body[snake]) {
+            throw Object.assign(new Error(`conflicting update field '${label}'`), { code: 'FLOWKIT_INVALID_REQUEST' })
+          }
+          return hasCamel ? body[camel] : hasSnake ? body[snake] : undefined
+        }
+        let normalized
+        try {
+          const operationId = pickField('operationId', 'operation_id', 'operationId')
+          const expectedRevision = pickField('expectedRevision', 'expected_revision', 'expectedRevision')
+          const waitId = pickField('waitId', 'wait_id', 'waitId')
+          const hasConfirm = Object.prototype.hasOwnProperty.call(body, 'confirm_local')
+            || Object.prototype.hasOwnProperty.call(body, 'confirmLocal')
+          const confirmLocal = pickField('confirm_local', 'confirmLocal', 'confirm_local')
+          if (hasConfirm && typeof confirmLocal !== 'boolean') {
+            throw Object.assign(new Error('update confirm_local must be a boolean'), { code: 'FLOWKIT_INVALID_REQUEST' })
+          }
+          normalized = { action: body.action, operationId, expectedRevision, waitId, confirmLocal: confirmLocal === true }
+        } catch (e) {
+          return workflowFailure(res, e)
+        }
+        try {
+          const detail = await flowkit.updateWorkflow(decodeURIComponent(updateM[1]), normalized)
+          return json(res, 200, { ok: true, ...detail })
         } catch (e) {
           return workflowFailure(res, e)
         }

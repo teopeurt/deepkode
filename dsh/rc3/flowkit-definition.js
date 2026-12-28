@@ -80,9 +80,19 @@ export function validateFlowDefinitionStructure(def) {
     if (stage.final !== undefined && typeof stage.final !== 'boolean') {
       throw fail(`stage '${sid}': final must be a boolean`);
     }
+    const pendingRoleRaw = stage.pendingRole !== undefined ? stage.pendingRole : stage.pending_role;
+    if (pendingRoleRaw !== undefined && pendingRoleRaw !== null
+      && (typeof pendingRoleRaw !== 'string' || pendingRoleRaw.trim().length === 0)) {
+      throw fail(`stage '${sid}': pendingRole must be a non-empty string or null`);
+    }
+    // A pendingRole stage with no entry steps parks for a human/role actor.
+    const humanGate = typeof pendingRoleRaw === 'string' && pendingRoleRaw.trim().length > 0;
     // Entry steps (shape only; host handlers decide which refs/kinds exist)
     if (stage.entry !== undefined) {
-      if (!Array.isArray(stage.entry) || stage.entry.length === 0) {
+      if (!Array.isArray(stage.entry)) {
+        throw fail(`stage '${sid}': entry must be an array`);
+      }
+      if (stage.entry.length === 0 && !(humanGate && !isFinal)) {
         throw fail(`stage '${sid}': entry must be a non-empty array`);
       }
       for (const step of stage.entry) {
@@ -100,23 +110,18 @@ export function validateFlowDefinitionStructure(def) {
           throw fail(`stage '${sid}': ${step.kind} decide must be a non-empty rule ref`);
         }
       }
-    } else if (!isFinal) {
+    } else if (!isFinal && !humanGate) {
       throw fail(`stage '${sid}': non-final stage must define entry steps`);
     }
     // Actions
     if (stage.actions !== undefined) {
       if (!isPlainObject(stage.actions)) throw fail(`stage '${sid}': actions must be a plain object`);
       for (const [name, action] of Object.entries(stage.actions)) {
-        if (!isPlainObject(action)) throw fail(`stage '${sid}': action '${name}' must be a plain object`);
-        if (typeof action.to !== 'string' || !stageIds.includes(action.to)) {
-          throw fail(`stage '${sid}': action '${name}' targets unknown stage '${String(action.to)}'`);
-        }
-        if (action.kind !== undefined && (typeof action.kind !== 'string' || action.kind.length === 0)) {
-          throw fail(`stage '${sid}': action '${name}' kind must be a non-empty string`);
-        }
+        validateActionShape(action, `stage '${sid}': action '${name}'`, stageIds);
       }
     } else if (!isFinal) {
-      throw fail(`stage '${sid}': non-final stage must define actions`);
+      const hasGlobalActions = isPlainObject(def.actions) && Object.keys(def.actions).length > 0;
+      if (!hasGlobalActions) throw fail(`stage '${sid}': non-final stage must define actions`);
     }
     // SLA
     if (stage.sla !== undefined) {
@@ -133,7 +138,27 @@ export function validateFlowDefinitionStructure(def) {
       }
     }
   }
+  if (def.actions !== undefined) {
+    if (!isPlainObject(def.actions)) throw fail('actions must be a plain object');
+    for (const [name, action] of Object.entries(def.actions)) {
+      validateActionShape(action, `action '${name}'`, stageIds);
+    }
+  }
   return def;
+
+  function validateActionShape(action, label, stageIds) {
+    if (!isPlainObject(action)) throw fail(`${label} must be a plain object`);
+    if (typeof action.to !== 'string' || !stageIds.includes(action.to)) {
+      throw fail(`${label} targets unknown stage '${String(action.to)}'`);
+    }
+    if (action.kind !== undefined && (typeof action.kind !== 'string' || action.kind.length === 0)) {
+      throw fail(`${label} kind must be a non-empty string`);
+    }
+    if (action.pendingRole !== undefined && action.pendingRole !== null
+      && (typeof action.pendingRole !== 'string' || action.pendingRole.trim().length === 0)) {
+      throw fail(`${label} pendingRole must be a non-empty string or null`);
+    }
+  }
 }
 
 /**
@@ -174,6 +199,38 @@ export function validateWorkflowDefinition(def) {
   }
   validateWorkflowActivityRules(def);
   return def;
+}
+
+// ---------- Action resolution (mirrors FlowKit Definition.action_definition) ----------
+
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
+
+/**
+ * Resolve an action from a stage-local declaration, otherwise from the
+ * definition's global actions unless disabled on the stage. Returns null when
+ * the action is not a legal choice for that stage.
+ */
+export function resolveWorkflowAction(definition, stageName, actionName) {
+  if (!isPlainObject(definition) || typeof stageName !== 'string' || typeof actionName !== 'string') return null;
+  const stage = isPlainObject(definition.stages) ? definition.stages[stageName] : null;
+  if (!isPlainObject(stage) || stage.final === true) return null;
+  if (isPlainObject(stage.actions) && hasOwn(stage.actions, actionName)) {
+    const action = stage.actions[actionName];
+    return isPlainObject(action) ? action : null;
+  }
+  const disabled = stage.disabledGlobalActions ?? stage.disabled_global_actions;
+  if (Array.isArray(disabled) && disabled.includes(actionName)) return null;
+  if (isPlainObject(definition.actions) && hasOwn(definition.actions, actionName)) {
+    const action = definition.actions[actionName];
+    return isPlainObject(action) ? action : null;
+  }
+  return null;
+}
+
+/** FlowKit treats an omitted action kind as "human"; only explicit kinds differ. */
+export function isHumanWorkflowAction(action) {
+  if (!isPlainObject(action)) return false;
+  return action.kind === undefined || action.kind === null || action.kind === '' || action.kind === 'human';
 }
 
 // ---------- Layout sanitizer ----------
