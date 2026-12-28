@@ -11,6 +11,7 @@ import {
   TickRequest, TickResponse,
   CancelRequest, CancelResponse,
   StatusRequest, StatusResponse,
+  UpdateRequest, UpdateResponse,
   StreamEventsRequest, RunEvent,
   method,
 } from './flowkit-messages.mjs';
@@ -72,6 +73,23 @@ export function createFlowKitClient({ socketPath, timeoutMs = 60_000, connectImp
         'Cancel', CancelRequest,
         { namespace, runId },
         CancelResponse,
+      );
+      return { run: parseJson(message.runJson) };
+    },
+
+    // Private human Update (fixed Phase 0.1 contract). expectedRevision is a
+    // canonical decimal string; the authorization token is only sent on the
+    // wire and never logged or returned.
+    async updateKernel({
+      namespace, runId, operationId, expectedRevision, action, projectId, cardId, authorization,
+    }) {
+      const revision = typeof expectedRevision === 'number' && Number.isSafeInteger(expectedRevision) && expectedRevision >= 0
+        ? String(expectedRevision)
+        : expectedRevision;
+      const { message } = await unaryCall(
+        'Update', UpdateRequest,
+        { namespace, runId, operationId, expectedRevision: revision, action, projectId, cardId, authorization },
+        UpdateResponse,
       );
       return { run: parseJson(message.runJson) };
     },

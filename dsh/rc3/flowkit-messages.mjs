@@ -88,4 +88,19 @@ export const WorkResponse = [
   { n: 2, name: "worked", type: "bool" },
 ];
 
+// Private human Update RPC (Phase 0.1 fixed contract): the private activity
+// token travels only in `authorization` and is never persisted or logged.
+export const UpdateRequest = [
+  { n: 1, name: "namespace", type: "string" },
+  { n: 2, name: "runId", type: "string" },
+  { n: 3, name: "operationId", type: "string" },
+  { n: 4, name: "expectedRevision", type: "string" },
+  { n: 5, name: "action", type: "string" },
+  { n: 6, name: "projectId", type: "string" },
+  { n: 7, name: "cardId", type: "string" },
+  { n: 8, name: "authorization", type: "string" },
+];
+
+export const UpdateResponse = [{ n: 1, name: "runJson", type: "string" }];
+
 export const method = (rpc) => `/flowkit_executor.Executor/${rpc}`;

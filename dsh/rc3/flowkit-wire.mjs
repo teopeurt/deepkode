@@ -137,29 +137,61 @@ class FrameParser {
 
 export function connect(socketPath) {
   // Deepkode restarts its executor sidecar; the vendored transport therefore
-  // treats the HTTP/2 session as replaceable: a request on a dead session
-  // reopens a fresh connection instead of poisoning every later call.
+  // treats the HTTP/2 session as replaceable: once a session is gone or has
+  // received GOAWAY, later calls open a fresh connection instead of reusing a
+  // poisoned session. In-flight failures are never retried here: a request
+  // that may already have reached the server is surfaced to the caller.
   let session = null
   const openSession = () => {
-    if (!session || session.destroyed || session.closed) {
-      session = http2.connect('http://flowkit-executor.local', {
+    if (session && (session.destroyed || session.closed)) {
+      const stale = session
+      session = null
+      try { stale.close() } catch { /* already gone */ }
+    }
+    if (!session) {
+      const next = http2.connect('http://flowkit-executor.local', {
         createConnection: () => net.createConnection({ path: socketPath }),
       })
-      // Transport-level failures (socket gone, GOAWAY) surface as per-request
-      // errors; a session-level listener only keeps the process from crashing.
-      session.on('error', () => {})
+      // Transport-level failures surface as per-request errors; invalidate the
+      // shared reference so subsequent calls reconnect rather than reuse it.
+      const forget = () => {
+        if (session === next) session = null
+      }
+      next.on('error', forget)
+      next.on('goaway', forget)
+      next.on('close', forget)
+      session = next
     }
     return session
   }
   const client = {
     socketPath,
     request(headers) {
-      return openSession().request(headers)
+      for (let attempt = 0; ; attempt += 1) {
+        const current = openSession()
+        try {
+          return current.request(headers)
+        } catch (error) {
+          // Only a synchronous refusal (nothing was written) is safe to
+          // redirect to a fresh session, and only when the session is stale.
+          const stale = current.destroyed || current.closed
+            || error?.code === 'ERR_HTTP2_INVALID_SESSION'
+            || error?.code === 'ERR_HTTP2_GOAWAY_SESSION'
+          if (attempt > 0 || !stale) throw error
+          if (session === current) session = null
+          try { current.close() } catch { /* already gone */ }
+        }
+      }
     },
-    reopen() {
-      const stale = session
+    reopen(stale) {
+      if (stale) {
+        if (session === stale) session = null
+        try { stale.close() } catch { /* already gone */ }
+        return
+      }
+      const live = session
       session = null
-      try { stale?.close() } catch { /* already gone */ }
+      try { live?.close() } catch { /* already gone */ }
     },
     close() {
       const live = session
@@ -174,18 +206,31 @@ export function close(client) {
   client.close()
 }
 
-// Transport failures (untyped errors) may hit a stale session after an
-// executor restart; the caller reopens a fresh connection and re-runs the call.
-const TRANSPORT_ATTEMPTS = 3
-const TRANSPORT_RETRY_MS = 150
+// A response stream that closes without grpc-status trailers (socket/session
+// loss, RST_STREAM) is an interrupted call, not a successful one. This untyped
+// error lets callers classify it as a transient transport outage.
+function incompleteStreamError(methodPath, req) {
+  const reset = typeof req?.rstCode === 'number' ? ` (rstCode=${req.rstCode})` : "";
+  const error = new Error(`grpc ${methodPath} stream closed without grpc-status trailers${reset}`);
+  error.code = "ERR_GRPC_MISSING_TRAILERS";
+  return error;
+}
+
+function invalidateStaleSession(client, req) {
+  const stale = req?.session;
+  if (!stale) return;
+  if (stale.destroyed || stale.closed) {
+    if (typeof client.reopen === "function") client.reopen(stale);
+  }
+}
 
 // Unary RPC: resolves { message } on stream end; rejects on non-zero
 // grpc-status trailers (with the decoded grpc-message). gRPC trailers are
 // mandatory, so completion waits for both the stream end and the trailers.
-// Typed gRPC statuses never retry; transport failures (a dead session after an
-// executor restart) reopen a fresh connection and retry, bounded.
+// Typed gRPC statuses never retry, and no in-flight call is retried
+// automatically because a lost response may hide a committed mutation.
 export function unaryCall(client, methodPath, requestSpec, msg, responseSpec, { timeoutMs = 60_000 } = {}) {
-  const attempt = (remaining) => new Promise((resolve, reject) => {
+  return new Promise((resolve, reject) => {
     let settled = false;
     const settle = (fn, value) => {
       if (!settled) {
@@ -196,8 +241,8 @@ export function unaryCall(client, methodPath, requestSpec, msg, responseSpec, { 
     };
 
     const timer = setTimeout(() => {
-      req.close(http2.constants.NGHTTP2_CANCEL);
       settle(reject, new Error(`grpc call ${methodPath} timed out`));
+      req.close(http2.constants.NGHTTP2_CANCEL);
     }, timeoutMs);
 
     const req = request(client, methodPath);
@@ -245,25 +290,39 @@ export function unaryCall(client, methodPath, requestSpec, msg, responseSpec, { 
 
     req.on("error", (error) => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (remaining > 1) {
-        client.reopen();
-        setTimeout(() => attempt(remaining - 1).then(resolve, reject), TRANSPORT_RETRY_MS);
-      } else {
-        reject(error);
-      }
+      invalidateStaleSession(client, req);
+      settle(reject, error);
     });
 
     req.on("end", () => {
       ended = true;
       maybeFinish();
+      if (!settled && trailers === null) {
+        // Defer past the current tick so a synchronous end-then-trailers
+        // emitter still resolves, while a real end without trailers rejects.
+        queueMicrotask(() => {
+          if (settled || trailers !== null) return;
+          invalidateStaleSession(client, req);
+          settle(reject, incompleteStreamError(methodPath, req));
+        });
+      }
+    });
+
+    req.on("close", () => {
+      if (settled) return;
+
+      if (trailers !== null) {
+        ended = true;
+        maybeFinish();
+        if (settled) return;
+      }
+
+      invalidateStaleSession(client, req);
+      settle(reject, incompleteStreamError(methodPath, req));
     });
 
     req.end(frame(encode(requestSpec, msg)));
   });
-
-  return attempt(TRANSPORT_ATTEMPTS);
 }
 
 // Server-streaming RPC: onEvent(message) fires per event as it arrives; the
@@ -289,8 +348,8 @@ export function streamCall(
     };
 
     const timer = setTimeout(() => {
-      req.close(http2.constants.NGHTTP2_CANCEL);
       settle(reject, new Error(`grpc stream ${methodPath} timed out`));
+      req.close(http2.constants.NGHTTP2_CANCEL);
     }, timeoutMs);
 
     const req = request(client, methodPath);
@@ -340,10 +399,35 @@ export function streamCall(
       maybeFinish();
     });
 
-    req.on("error", (error) => settle(reject, error));
+    req.on("error", (error) => {
+      if (settled) return;
+      invalidateStaleSession(client, req);
+      settle(reject, error);
+    });
     req.on("end", () => {
       ended = true;
       maybeFinish();
+      if (!settled && trailers === null) {
+        // Defer past the current tick so a synchronous end-then-trailers
+        // emitter still resolves, while a real end without trailers rejects.
+        queueMicrotask(() => {
+          if (settled || trailers !== null) return;
+          invalidateStaleSession(client, req);
+          settle(reject, incompleteStreamError(methodPath, req));
+        });
+      }
+    });
+    req.on("close", () => {
+      if (settled) return;
+
+      if (trailers !== null) {
+        ended = true;
+        maybeFinish();
+        if (settled) return;
+      }
+
+      invalidateStaleSession(client, req);
+      settle(reject, incompleteStreamError(methodPath, req));
     });
 
     req.end(frame(encode(requestSpec, msg)));

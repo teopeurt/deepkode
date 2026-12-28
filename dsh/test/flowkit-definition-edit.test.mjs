@@ -18,6 +18,8 @@ import { apply as applyApi } from '../rc3/deepkode-api.js';
 import {
   FLOWKIT_DEFINITION,
   FLOWKIT_DEFINITION_JSON,
+  isHumanWorkflowAction,
+  resolveWorkflowAction,
   sanitizeWorkflowLayout,
   validateFlowDefinitionStructure,
   validateWorkflowDefinition,
@@ -319,6 +321,57 @@ test('validateFlowDefinitionStructure accepts arbitrary FlowKit ids/refs and AI 
     }),
     (e) => e.code === 'FLOWKIT_DEFINITION_INVALID' && /gate/.test(e.message),
   );
+});
+
+test('validateWorkflowDefinition accepts a human-wait stage, validates pendingRole and resolves stage/global human actions', () => {
+  const def = JSON.parse(JSON.stringify(FLOWKIT_DEFINITION));
+  def.stages.approval = {
+    pendingRole: 'owner',
+    actions: {
+      approve: { to: 'done', kind: 'human' },
+      deny: { to: 'failed', kind: 'human' },
+    },
+  };
+  assert.equal(validateWorkflowDefinition(def).id, 'deepkode-engineering');
+
+  const emptyEntry = JSON.parse(JSON.stringify(def));
+  emptyEntry.stages.approval.entry = [];
+  assert.equal(validateWorkflowDefinition(emptyEntry).id, 'deepkode-engineering');
+
+  INVALID(() => validateWorkflowDefinition({ ...def, stages: { ...def.stages, approval: { ...def.stages.approval, pendingRole: 7 } } }), /pendingRole/);
+  INVALID(() => validateWorkflowDefinition({ ...def, stages: { ...def.stages, approval: { ...def.stages.approval, pendingRole: '   ' } } }), /pendingRole/);
+
+  // A non-final stage with neither entry nor pendingRole is still rejected.
+  INVALID(() => validateWorkflowDefinition({
+    ...def,
+    stages: { ...def.stages, approval: { actions: def.stages.approval.actions } },
+  }), /must define entry/);
+
+  // Global actions are structurally validated and resolved FlowKit-style.
+  def.actions = { publish: { to: 'done', kind: 'human' } };
+  assert.equal(validateWorkflowDefinition(def).id, 'deepkode-engineering');
+  assert.equal(resolveWorkflowAction(def, 'approval', 'approve').kind, 'human');
+  assert.deepEqual(resolveWorkflowAction(def, 'approval', 'publish'), def.actions.publish);
+  assert.equal(resolveWorkflowAction(def, 'done', 'publish'), null);
+  assert.equal(isHumanWorkflowAction(resolveWorkflowAction(def, 'approval', 'publish')), true);
+  assert.equal(isHumanWorkflowAction(resolveWorkflowAction(FLOWKIT_DEFINITION, 'triage', 'proceed')), false);
+  assert.equal(resolveWorkflowAction(FLOWKIT_DEFINITION, 'triage', 'missing'), null);
+
+  const disabled = JSON.parse(JSON.stringify(def));
+  disabled.stages.approval.disabledGlobalActions = ['publish'];
+  assert.equal(resolveWorkflowAction(disabled, 'approval', 'publish'), null);
+
+  // A human-wait stage may rely solely on global actions.
+  const globalOnly = JSON.parse(JSON.stringify(FLOWKIT_DEFINITION));
+  globalOnly.actions = { publish: { to: 'done', kind: 'human' } };
+  globalOnly.stages.approval = { pendingRole: 'owner' };
+  assert.equal(validateWorkflowDefinition(globalOnly).id, 'deepkode-engineering');
+  assert.deepEqual(resolveWorkflowAction(globalOnly, 'approval', 'publish'), globalOnly.actions.publish);
+
+  INVALID(() => validateWorkflowDefinition({
+    ...def,
+    actions: { bad: { to: 'limbo', kind: 'human' } },
+  }), /targets unknown stage/);
 });
 
 // ---------- 3. layout sanitizer ----------
