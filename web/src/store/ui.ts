@@ -5,7 +5,7 @@ import { create } from 'zustand';
 // 'kanban'/'graph' are legacy members kept only so the retired KanbanView/GraphView
 // files still typecheck; navigation maps graph → workflow and kanban → board (App.parseHash).
 export type ViewId = 'home' | 'projhome' | 'workflow' | 'board' | 'kanban' | 'chat' | 'sessions' | 'graph' | 'kb' | 'files' | 'metrics' | 'experiment' | 'approvals';
-export type DrawerTab = 'comments' | 'brief' | 'artifact' | 'trajectory' | 'log';
+export type DrawerTab = 'comments' | 'brief' | 'artifact' | 'trajectory' | 'log' | 'result';
 
 interface ToastItem {
   id: number;

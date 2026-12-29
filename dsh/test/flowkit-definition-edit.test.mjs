@@ -374,6 +374,30 @@ test('validateWorkflowDefinition accepts a human-wait stage, validates pendingRo
   }), /targets unknown stage/);
 });
 
+test('validateWorkflowDefinition keeps model overrides to strings or {provider, model} and checks route actions at rule stages', () => {
+  const def = mutatedDefinition();
+  def.activities = JSON.parse(JSON.stringify(FLOWKIT_DEFINITION.activities));
+  def.rules = JSON.parse(JSON.stringify(FLOWKIT_DEFINITION.rules));
+
+  def.activities.triage.model = { provider: 'deepseek-official', model: 'deepseek-v4-flash' };
+  assert.equal(validateWorkflowDefinition(def).id, 'deepkode-engineering');
+  def.activities.triage.model = 'reviewer-model';
+  assert.equal(validateWorkflowDefinition(def).id, 'deepkode-engineering');
+
+  const badModel = JSON.parse(JSON.stringify(def));
+  badModel.activities.triage.model = { provider: 'deepseek-official' };
+  INVALID(() => validateWorkflowDefinition(badModel), /activities\.triage\.model\.model/);
+
+  // routeAssess is evaluated on assess, where 'reject' is not a declared action.
+  const badRoute = JSON.parse(JSON.stringify(def));
+  badRoute.rules.routeAssess.mapping.block = 'reject';
+  INVALID(() => validateWorkflowDefinition(badRoute), /not legal at stage 'assess'/);
+
+  const legalRoute = JSON.parse(JSON.stringify(def));
+  legalRoute.rules.routeAssess.mapping.block = 'block';
+  assert.equal(validateWorkflowDefinition(legalRoute).id, 'deepkode-engineering');
+});
+
 // ---------- 3. layout sanitizer ----------
 
 test('sanitizeWorkflowLayout keeps node-id → finite x/y and drops the rest', () => {

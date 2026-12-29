@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../deepkode-storage.js';
 import { createFlowkitService } from '../rc3/deepkode-flowkit.js';
+import { workflowResult, MAX_RESULT_STEPS, MAX_RESULT_TEXT } from '../rc3/flowkit-result.mjs';
+import { TRANSITION_LIMIT_TEXT } from '../rc3/flowkit-outcome.mjs';
 
 function makeBoard() {
   return {
@@ -224,12 +226,23 @@ test('getWorkflow detail exposes pinned brief, transitions, activities, recorded
     assert.deepEqual(requested, ['task-b2']);
     const serialized = JSON.stringify(result.detail);
     for (const secret of [
-      'SECRET MODEL SUMMARY', 'SECOND SECRET SUMMARY', 'DO NOT EXPOSE PROMPT OR SUMMARY',
-      'PRIVATE FINDINGS', 'RAW SECRET FILE CONTENT', 'RAW SECRET SESSION BODY', 'model-ghost.txt',
+      'RAW SECRET FILE CONTENT', 'RAW SECRET SESSION BODY',
     ]) {
-      if (secret === 'model-ghost.txt') continue;
       assert.ok(!serialized.includes(secret), `detail leaked ${secret}`);
     }
+    // Phase 1: stored agent explanations are exposed only through the bounded
+    // result steps (labelled by activity and session), never raw session data.
+    const { result: resultPayload, ...detailWithoutResult } = result.detail;
+    const detailSerialized = JSON.stringify(detailWithoutResult);
+    for (const secret of [
+      'SECRET MODEL SUMMARY', 'SECOND SECRET SUMMARY', 'DO NOT EXPOSE PROMPT OR SUMMARY', 'PRIVATE FINDINGS',
+    ]) {
+      assert.ok(!detailSerialized.includes(secret), `detail leaked ${secret} outside result`);
+    }
+    assert.deepEqual(resultPayload.steps.map((step) => step.activity), [
+      'triage', 'assess_code', 'branch_task:t1', 'branch_task:t2', 'synthesize',
+    ]);
+    assert.equal(resultPayload.summary, 'SECRET SYNTHESIS');
   } finally {
     await fixture.cleanup();
   }
@@ -587,4 +600,242 @@ test('caps bound transitions, activities, and artifacts and set truncated', asyn
   } finally {
     await fixture.cleanup();
   }
+});
+
+const row = (operationKey, state) => ({ operation_key: operationKey, state_json: JSON.stringify(state) });
+
+const stepShape = (stage, activity, sessionId, text) => ({ stage, activity, sessionId, text });
+
+test('GET detail exposes goal outcome and bounded result steps for historical shapes', async () => {
+  const fixture = makeService({ readSessionEvents: async () => [] });
+  const cases = [
+    {
+      runId: 'wf-reject',
+      status: 'Completed',
+      stage: 'failed',
+      run: {
+        status: 'Completed',
+        stage: 'failed',
+        projections: { kernelState: { events: transitionEvents([[1, 'triage', 'failed', 'reject']]) } },
+      },
+      rows: [
+        ['kernel.system_step:triage', { output: { triage: { route: 'reject', summary: 'Directory scan is not implementable.' } }, session_id: 'task-triage' }],
+      ],
+      outcome: { state: 'unsuccessful', reason: 'Directory scan is not implementable.', source: 'triage', verified: 'none' },
+      steps: [stepShape('triage', 'triage', 'task-triage', 'Directory scan is not implementable.')],
+      summary: '',
+      evidence: [],
+    },
+    {
+      runId: 'wf-block',
+      status: 'Completed',
+      stage: 'failed',
+      run: {
+        status: 'Completed',
+        stage: 'failed',
+        projections: {
+          kernelState: {
+            events: transitionEvents([
+              [1, 'triage', 'assess', 'proceed'],
+              [2, 'assess', 'failed', 'block'],
+            ]),
+          },
+        },
+      },
+      rows: [
+        ['kernel.system_step:triage', { output: { triage: { route: 'proceed', summary: 'Proceed.' } }, session_id: 'task-triage' }],
+        ['kernel.system_step:assess_code', { output: { assess: { verdict: 'block', round: 1, findings: ['Missing acceptance criteria'] } }, session_id: 'task-assess' }],
+      ],
+      outcome: { state: 'unsuccessful', reason: 'Assessment verdict \'block\': Missing acceptance criteria', source: 'assess', verified: 'none' },
+      steps: [
+        stepShape('triage', 'triage', 'task-triage', 'Proceed.'),
+        stepShape('assess', 'assess_code', 'task-assess', 'Assessment verdict: block. Findings: Missing acceptance criteria'),
+      ],
+      summary: '',
+      evidence: [],
+    },
+    {
+      runId: 'wf-branch',
+      status: 'Completed',
+      stage: 'failed',
+      run: {
+        status: 'Completed',
+        stage: 'failed',
+        tasks: [{ id: 't1', status: 'completed' }, { id: 't2', status: 'failed' }],
+        projections: {
+          kernelState: {
+            events: transitionEvents([
+              [1, 'triage', 'assess', 'proceed'],
+              [2, 'assess', 'execute', 'proceed'],
+              [3, 'execute', 'failed', 'fail'],
+            ]),
+          },
+        },
+      },
+      rows: [
+        ['kernel.plan:engineering', { output: { tasks: [{ id: 't1', agent: 'coder', input: { goal: 'write code' } }, { id: 't2', agent: 'tester', input: { goal: 'run tests' } }] }, session_id: 'task-plan' }],
+        ['kernel.branch_task:t1', { output: { taskId: 't1', summary: 'Wrote the code.', evidence: ['created src/a.js'] }, session_id: 'task-t1', observed_changes: [{ path: 'src/a.js', kind: 'created' }] }],
+        ['kernel.branch_task:t2', { output: { taskId: 't2', summary: 'Tests failed on empty input.', evidence: ['tests failed'] }, session_id: 'task-t2' }],
+      ],
+      outcome: { state: 'unsuccessful', reason: 'Tests failed on empty input.', source: 'branch', verified: 'recorded' },
+      steps: [
+        stepShape('execute', 'plan', 'task-plan', 't1 (coder): write code; t2 (tester): run tests'),
+        stepShape('execute', 'branch_task:t1', 'task-t1', 'Wrote the code.'),
+        stepShape('execute', 'branch_task:t2', 'task-t2', 'Tests failed on empty input.'),
+      ],
+      summary: '',
+      evidence: ['created src/a.js', 'tests failed'],
+    },
+    {
+      runId: 'wf-budget',
+      status: 'Completed',
+      stage: 'failed',
+      run: {
+        status: 'Completed',
+        stage: 'failed',
+        error: TRANSITION_LIMIT_TEXT,
+        projections: { kernelState: { events: transitionEvents([[1, 'assess', 'failed', 'fail']]) } },
+      },
+      rows: [
+        ['kernel.system_step:assess_code', { output: { assess: { verdict: 'revise', round: 3, findings: 'Re-check assumptions.' } }, session_id: 'task-assess' }],
+      ],
+      outcome: { state: 'unsuccessful', reason: TRANSITION_LIMIT_TEXT, source: 'transition_limit', verified: 'none' },
+      steps: [stepShape('assess', 'assess_code', 'task-assess', 'Assessment verdict: revise. Findings: Re-check assumptions.')],
+      summary: '',
+      evidence: [],
+    },
+    {
+      runId: 'wf-waiting',
+      status: 'Waiting',
+      stage: 'awaiting_human',
+      run: {
+        status: 'Waiting',
+        stage: 'awaiting_human',
+        projections: { kernelState: { phase: 'human', state: { pendingRole: 'owner' } } },
+      },
+      rows: [],
+      outcome: { state: 'needs_input', reason: 'Waiting for owner input.', source: 'human_wait', verified: 'none' },
+      steps: [],
+      summary: '',
+      evidence: [],
+    },
+    {
+      runId: 'wf-cancelled',
+      status: 'Cancelled',
+      stage: 'execute',
+      run: { status: 'Cancelled', stage: 'execute' },
+      rows: [],
+      outcome: { state: 'cancelled', reason: 'Workflow run was cancelled.', source: 'engine', verified: 'none' },
+      steps: [],
+      summary: '',
+      evidence: [],
+    },
+    {
+      runId: 'wf-kernel',
+      status: 'Failed',
+      stage: 'execute',
+      run: { status: 'Failed', stage: 'execute', error: 'workflow stalled: no executable work within the retry window' },
+      rows: [],
+      outcome: { state: 'execution_error', reason: 'workflow stalled: no executable work within the retry window', source: 'stall', verified: 'none' },
+      steps: [],
+      summary: '',
+      evidence: [],
+    },
+    {
+      runId: 'wf-success',
+      status: 'Completed',
+      stage: 'done',
+      run: {
+        status: 'Completed',
+        stage: 'done',
+        projections: {
+          kernelState: {
+            events: transitionEvents([
+              [1, 'triage', 'assess', 'proceed'],
+              [2, 'assess', 'execute', 'proceed'],
+              [3, 'execute', 'done', 'complete'],
+            ]),
+          },
+        },
+      },
+      rows: [
+        ['kernel.system_step:triage', { output: { triage: { route: 'proceed', summary: 'Proceed.' } }, session_id: 'task-triage' }],
+        ['kernel.system_step:assess_code', { output: { assess: { verdict: 'proceed', round: 1, findings: [] } }, session_id: 'task-assess' }],
+        ['kernel.plan:engineering', { output: { tasks: [{ id: 't1', agent: 'coder', input: {} }] }, session_id: 'task-plan' }],
+        ['kernel.branch_task:t1', { output: { taskId: 't1', summary: 'Implemented the change.', evidence: [] }, session_id: 'task-t1' }],
+        ['kernel.synthesize:main', { output: { output: { summary: 'Implemented and verified.', evidence: [] } }, session_id: 'task-synth' }],
+      ],
+      outcome: { state: 'succeeded', reason: 'Implemented and verified.', source: 'synthesize', verified: 'none' },
+      steps: [
+        stepShape('triage', 'triage', 'task-triage', 'Proceed.'),
+        stepShape('assess', 'assess_code', 'task-assess', 'Assessment verdict: proceed'),
+        stepShape('execute', 'plan', 'task-plan', 't1 (coder)'),
+        stepShape('execute', 'branch_task:t1', 'task-t1', 'Implemented the change.'),
+        stepShape('execute', 'synthesize', 'task-synth', 'Implemented and verified.'),
+      ],
+      summary: 'Implemented and verified.',
+      evidence: [],
+    },
+  ];
+  try {
+    for (const entry of cases) {
+      addRun(fixture.storage, {
+        runId: entry.runId, status: entry.status, stage: entry.stage,
+        title: entry.runId, description: `Case ${entry.runId}`, run: entry.run,
+      });
+      entry.rows.forEach(([operationKey, state], index) => {
+        addActivity(fixture.storage, entry.runId, `${entry.runId}:${operationKey}`, state, index + 1);
+      });
+      const view = await fixture.service.getWorkflow(entry.runId);
+      assert.deepEqual(view.outcome, entry.outcome, `${entry.runId}: top-level outcome`);
+      assert.deepEqual(view.detail.outcome, entry.outcome, `${entry.runId}: detail outcome`);
+      assert.deepEqual(view.result, view.detail.result, `${entry.runId}: result mirrored in detail`);
+      assert.equal(view.result.summary, entry.summary, `${entry.runId}: summary`);
+      assert.deepEqual(view.result.steps, entry.steps, `${entry.runId}: steps`);
+      assert.deepEqual(view.result.evidence, entry.evidence, `${entry.runId}: evidence`);
+      assert.equal(view.result.truncated, false, `${entry.runId}: truncated`);
+      assert.equal(view.detail.diagnostics.artifacts_status, view.outcome.verified, `${entry.runId}: verified mirrors diagnostics`);
+      assert.ok(view.result.steps.length <= MAX_RESULT_STEPS);
+      for (const step of view.result.steps) assert.ok(step.text.length <= MAX_RESULT_TEXT);
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('workflowResult orders by stage then operation key, skips malformed rows, and bounds output', () => {
+  const longText = 'x'.repeat(MAX_RESULT_TEXT + 300);
+  const rows = [
+    row('wf-1:kernel.synthesize:main', { output: { output: { summary: longText, evidence: ['created notes.txt'] } }, session_id: 'task-synth' }),
+    row('wf-1:kernel.branch_task:t2', { output: { taskId: 't2', summary: 'second', evidence: [] }, session_id: 'task-t2' }),
+    { operation_key: 'wf-1:kernel.branch_task:bad', state_json: '{broken-json' },
+    row('wf-1:kernel.system_step:assess_code', { output: { assess: { verdict: 'proceed', findings: ['fine'] } }, session_id: 'task-assess' }),
+    row('wf-1:kernel.branch_task:t1', { output: { taskId: 't1', summary: longText, evidence: [] }, session_id: 'task-t1' }),
+    { operation_key: 'wf-1:kernel.rule:routeTriage', state_json: JSON.stringify({ output: { action: 'proceed' } }) },
+    row('wf-1:kernel.plan:engineering', { output: { tasks: [{ id: 't1', agent: 'coder', input: {} }] }, session_id: 'task-plan' }),
+    row('wf-1:kernel.system_step:triage', { output: { triage: { route: 'proceed', summary: 'Proceed.' } }, session_id: 'task-triage' }),
+    { operation_key: 'wf-1:kernel.branch_task:t3', state_json: JSON.stringify(null) },
+    'not-a-row',
+  ];
+  const result = workflowResult({ run: {}, activityRows: rows });
+  assert.deepEqual(
+    result.steps.map((step) => step.activity),
+    ['triage', 'assess_code', 'plan', 'branch_task:t1', 'branch_task:t2', 'synthesize'],
+  );
+  assert.equal(result.steps[3].text.length, MAX_RESULT_TEXT);
+  assert.equal(result.summary.length, MAX_RESULT_TEXT);
+  assert.equal(result.truncated, true);
+  assert.deepEqual(result.evidence, ['created notes.txt']);
+
+  const many = Array.from({ length: MAX_RESULT_STEPS + 8 }, (_, index) => row(
+    `wf-1:kernel.branch_task:t${String(index).padStart(2, '0')}`,
+    { output: { taskId: `t${index}`, summary: `task ${index}`, evidence: [] }, session_id: `task-t${index}` },
+  ));
+  const capped = workflowResult({ run: {}, activityRows: many });
+  assert.equal(capped.steps.length, MAX_RESULT_STEPS);
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.summary, '');
+
+  const empty = workflowResult({ run: null, activityRows: null });
+  assert.deepEqual(empty, { summary: '', steps: [], evidence: [], truncated: false });
 });

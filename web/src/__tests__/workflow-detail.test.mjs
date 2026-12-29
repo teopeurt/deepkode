@@ -9,6 +9,10 @@ import {
   workflowMappedSessions,
   workflowDetailMatches,
   hasValidSessionTarget,
+  outcomeLabel,
+  outcomeTone,
+  workflowDefaultsToResult,
+  workflowReplyActions,
 } from '../views/workflowDetail.mjs';
 
 test('normalizes and orders transitions, activities, artifacts and truncated', () => {
@@ -159,4 +163,148 @@ test('session target is valid only for a non-empty id on this card', () => {
   assert.equal(hasValidSessionTarget(card, '   '), false);
   assert.equal(hasValidSessionTarget(card, 'task-other'), false);
   assert.equal(hasValidSessionTarget({ executions: {} }, 'task-real'), false);
+});
+
+test('normalizes outcome, result, revision, waitId and waitActions', () => {
+  const detail = normalizeWorkflowDetail({
+    outcome: { state: 'unsuccessful', reason: ' Assessment rejected the requirement ', source: ' assessment ', verified: 'recorded' },
+    result: {
+      summary: ' Could not complete ',
+      steps: [
+        { stage: 'triage', activity: 'triage', sessionId: ' task-triage ', text: 'Out of scope.' },
+        { stage: 'assess', activity: 'assess', session_id: 'task-assess', text: 'Blocked by <b>policy</b>' },
+        { stage: '', activity: '', sessionId: '', text: '' },
+        null,
+      ],
+      evidence: [' scan.txt ', '', 42],
+      truncated: true,
+    },
+    revision: '7',
+    waitId: 'wait-abc',
+    waitActions: ['approve', ' revise ', '', 7],
+  });
+  assert.deepEqual(detail.outcome, {
+    state: 'unsuccessful',
+    reason: 'Assessment rejected the requirement',
+    source: 'assessment',
+    verified: 'recorded',
+  });
+  assert.deepEqual(detail.result, {
+    summary: 'Could not complete',
+    steps: [
+      { stage: 'triage', activity: 'triage', sessionId: 'task-triage', text: 'Out of scope.' },
+      { stage: 'assess', activity: 'assess', sessionId: 'task-assess', text: 'Blocked by <b>policy</b>' },
+    ],
+    evidence: ['scan.txt'],
+    truncated: true,
+  });
+  assert.equal(detail.revision, '7');
+  assert.equal(detail.waitId, 'wait-abc');
+  assert.deepEqual(detail.waitActions, ['approve', 'revise']);
+});
+
+test('accepts snake_case wait fields and outer response fields without inventing data', () => {
+  const snake = normalizeWorkflowDetail({
+    wait_id: 'wait-snake',
+    wait_actions: ['retry', 'cancel'],
+    revision: '0',
+    outcome: { state: 'needs_input', reason: '', source: 'wait', verified: 'none' },
+    result: { summary: null, steps: [], evidence: [], truncated: false },
+  });
+  assert.equal(snake.waitId, 'wait-snake');
+  assert.deepEqual(snake.waitActions, ['retry', 'cancel']);
+  assert.equal(snake.revision, '0');
+  assert.equal(snake.outcome.state, 'needs_input');
+
+  const outer = normalizeWorkflowDetail(
+    { brief: { title: 'Run', description: '' }, transitions: [], activities: [], artifacts: [] },
+    {
+      outcome: { state: 'succeeded', reason: 'Completed', source: 'engine', verified: 'unavailable' },
+      result: { summary: 'Done', steps: [], evidence: ['out.txt'], truncated: false },
+      revision: '12',
+      waitId: 'wait-outer',
+      waitActions: ['continue'],
+    },
+  );
+  assert.equal(outer.outcome.state, 'succeeded');
+  assert.equal(outer.result.summary, 'Done');
+  assert.equal(outer.revision, '12');
+  assert.equal(outer.waitId, 'wait-outer');
+  assert.deepEqual(outer.waitActions, ['continue']);
+
+  const wrapped = normalizeWorkflowDetail({
+    detail: { brief: { title: 'Wrapped', description: '' } },
+    outcome: { state: 'cancelled', reason: 'Stopped', source: 'owner', verified: 'none' },
+    result: { summary: 'Stopped early', steps: [], evidence: [], truncated: false },
+    revision: '3',
+  });
+  assert.equal(wrapped.brief.title, 'Wrapped');
+  assert.equal(wrapped.outcome.state, 'cancelled');
+  assert.equal(wrapped.result.summary, 'Stopped early');
+  assert.equal(wrapped.revision, '3');
+});
+
+test('malformed outcome/result/revision and waitActions without waitId are dropped', () => {
+  const detail = normalizeWorkflowDetail({
+    outcome: { state: 'made_up', reason: 'x' },
+    result: { summary: '', steps: [null], evidence: [null], truncated: 'yes' },
+    revision: '01',
+    waitActions: ['approve'],
+    brief: null,
+    transitions: [],
+    activities: [],
+    artifacts: [],
+    truncated: false,
+  });
+  assert.equal(detail.outcome, null);
+  assert.deepEqual(detail.result, { summary: null, steps: [], evidence: [], truncated: false });
+  assert.equal(detail.revision, null);
+  assert.equal(detail.waitId, null);
+  assert.deepEqual(detail.waitActions, []);
+  const invalid = normalizeWorkflowDetail({ outcome: { state: 'succeeded', verified: 'maybe' } });
+  assert.equal(invalid.outcome.verified, 'unavailable');
+});
+
+test('outcome labels and tones cover every goal outcome state', () => {
+  assert.equal(outcomeLabel('in_progress'), 'In progress');
+  assert.equal(outcomeLabel('needs_input'), 'Needs input');
+  assert.equal(outcomeLabel('succeeded'), 'Succeeded');
+  assert.equal(outcomeLabel('unsuccessful'), 'Unsuccessful');
+  assert.equal(outcomeLabel('cancelled'), 'Cancelled');
+  assert.equal(outcomeLabel('execution_error'), 'Execution error');
+  assert.equal(outcomeLabel('unknown'), 'Unknown');
+  assert.equal(outcomeLabel({ state: 'succeeded' }), 'Succeeded');
+  assert.equal(outcomeTone('in_progress'), 'info');
+  assert.equal(outcomeTone('needs_input'), 'warn');
+  assert.equal(outcomeTone('succeeded'), 'ok');
+  assert.equal(outcomeTone('unsuccessful'), 'warn');
+  assert.equal(outcomeTone('cancelled'), 'muted');
+  assert.equal(outcomeTone('execution_error'), 'bad');
+  assert.equal(outcomeTone('unknown'), 'muted');
+  assert.equal(outcomeTone(null), 'muted');
+});
+
+test('result is the default view for every settled outcome, not in_progress', () => {
+  assert.equal(workflowDefaultsToResult({ outcome: { state: 'succeeded' } }), true);
+  assert.equal(workflowDefaultsToResult({ outcome: { state: 'needs_input' } }), true);
+  assert.equal(workflowDefaultsToResult({ outcome: { state: 'unsuccessful' } }), true);
+  assert.equal(workflowDefaultsToResult({ outcome: { state: 'cancelled' } }), true);
+  assert.equal(workflowDefaultsToResult({ outcome: { state: 'execution_error' } }), true);
+  assert.equal(workflowDefaultsToResult({ outcome: { state: 'in_progress' } }), false);
+  assert.equal(workflowDefaultsToResult({ outcome: null }), false);
+  assert.equal(workflowDefaultsToResult(null), false);
+});
+
+test('reply actions are exposed only for a needs_input wait with a waitId', () => {
+  const ready = normalizeWorkflowDetail({
+    outcome: { state: 'needs_input', reason: 'Owner must choose', source: 'kernel', verified: 'none' },
+    revision: '4',
+    waitId: 'wait-abc',
+    waitActions: ['approve', 'revise'],
+  });
+  assert.deepEqual(workflowReplyActions(ready), ['approve', 'revise']);
+  assert.deepEqual(workflowReplyActions({ ...ready, outcome: { ...ready.outcome, state: 'succeeded' } }), []);
+  assert.deepEqual(workflowReplyActions({ ...ready, waitId: null }), []);
+  assert.deepEqual(workflowReplyActions({ ...ready, waitActions: [] }), []);
+  assert.deepEqual(workflowReplyActions(null), []);
 });

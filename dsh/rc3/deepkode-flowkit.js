@@ -43,6 +43,8 @@ import {
   validateWorkflowDefinition,
 } from './flowkit-definition.js'
 import { normalizeWorkflowTemplate } from './flowkit-template.js'
+import { goalOutcome } from './flowkit-outcome.mjs'
+import { workflowResult } from './flowkit-result.mjs'
 import {
   MAX_ACTIVITIES,
   MAX_ARTIFACTS,
@@ -488,6 +490,28 @@ export function createFlowkitService({
     return pendingRole === 'owner' && phase === 'human'
   }
 
+  /** Declared human actions of the pinned template at one stage, in declaration order. */
+  const waitActionsFor = (template, stageName) => {
+    if (typeof stageName !== 'string' || stageName.length === 0) return []
+    const stages = isPlainObject(template?.stages) ? template.stages : {}
+    const stage = isPlainObject(stages[stageName]) ? stages[stageName] : null
+    if (!stage) return []
+    const names = []
+    const seen = new Set()
+    const add = (name) => {
+      if (typeof name === 'string' && name.length > 0 && !seen.has(name)) {
+        seen.add(name)
+        names.push(name)
+      }
+    }
+    if (isPlainObject(stage.actions)) for (const name of Object.keys(stage.actions)) add(name)
+    if (isPlainObject(template.actions)) for (const name of Object.keys(template.actions)) add(name)
+    return names.filter((name) => {
+      const action = resolveWorkflowAction(template, stageName, name)
+      return action !== null && isHumanWorkflowAction(action)
+    })
+  }
+
   const waitIdentityFor = (row, run) => {
     if (!cfg.activityToken || !isEligibleOwnerWait(run)) return null
     const pinRunId = run?.pin?.run_id
@@ -619,6 +643,7 @@ export function createFlowkitService({
   async function buildWorkflowView(row, run) {
     const effective = isPlainObject(run) ? run : parseStoredRun(row)
     const detail = await buildWorkflowDetail(row, effective)
+    const revision = revisionValue(effective)
     const view = {
       run_id: row.run_id,
       card_id: row.card_id,
@@ -627,12 +652,21 @@ export function createFlowkitService({
       stage: effective?.stage ?? row.stage,
       tasks: extractTasks(effective),
       workflow: effective ?? {},
+      revision: revision === null ? null : revision.toString(),
+      outcome: detail.outcome,
+      result: detail.result,
       detail,
     }
     const waitId = waitIdentityFor(row, effective)
     if (waitId) {
       view.waitId = waitId
       view.wait_id = waitId
+      const stageName = typeof effective?.stage === 'string' && effective.stage.length > 0
+        ? effective.stage
+        : row.stage
+      const waitActions = waitActionsFor(pinnedTemplate(row), stageName)
+      view.waitActions = waitActions
+      view.wait_actions = waitActions
     }
     return view
   }
@@ -1078,6 +1112,9 @@ export function createFlowkitService({
           ? String(a.operation_key).localeCompare(String(b.operation_key))
           : aTime - bTime
       })
+    // Outcome/result only ever see paths this run owns (cross-run rows are
+    // already counted as malformed by the detail loop below).
+    const runRows = rows.filter((activityRow) => parseOperationKey(row.run_id, activityRow.operation_key) !== null)
 
     const taskStatuses = new Map()
     for (const task of extractTasks(run)) {
@@ -1217,6 +1254,16 @@ export function createFlowkitService({
           ? 'unavailable'
           : 'none'
 
+    const outcome = goalOutcome({
+      status: run?.status ?? row.status,
+      stage: run?.stage ?? row.stage,
+      run,
+      activityRows: runRows,
+      transitions,
+      artifactsStatus,
+    })
+    const result = workflowResult({ run, activityRows: runRows })
+
     return {
       brief,
       transitions,
@@ -1229,6 +1276,8 @@ export function createFlowkitService({
         malformed_activity_rows: malformedActivityRows,
         session_evidence_errors: sessionEvidenceErrors,
       },
+      outcome,
+      result,
     }
   }
 

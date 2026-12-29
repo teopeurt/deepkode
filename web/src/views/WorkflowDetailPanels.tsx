@@ -1,15 +1,16 @@
 // Responsibility: workflow-aware drawer tab panes —— Brief shows the selected run's
-// saved requirement (with an honest card fallback), Trajectory shows recorded
+// saved requirement (with an honest card fallback), Result shows the goal outcome and
+// stored explanations with explicit provenance, Trajectory shows recorded
 // transitions/branches, Log shows run diagnostics and real mapped sessions (never a
 // fake/empty session id), Artifacts shows recorded paths, and Comments explains that
 // workflow runs use Retry rather than a comment composer.
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import type { DrawerTab } from '../store/ui';
-import type { WorkflowRunDetail, WorkflowSummary, WorkflowTask } from '../api/client';
+import { updateWorkflow, WorkflowUpdateError, type WorkflowRunDetail, type WorkflowSummary, type WorkflowTask } from '../api/client';
 import { Button } from '../components/Button';
 import { Markdown } from '../components/Markdown';
 // @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
-import { normalizeWorkflowDetail, workflowBriefModel, workflowArtifactState, workflowMappedSessions } from './workflowDetail.mjs';
+import { normalizeWorkflowDetail, outcomeLabel, outcomeTone, workflowBriefModel, workflowArtifactState, workflowMappedSessions, workflowReplyActions } from './workflowDetail.mjs';
 
 type NormalizedWorkflowDetail = NonNullable<WorkflowRunDetail['detail']>;
 type ArtifactState = 'loading' | 'error' | 'unavailable' | 'recorded' | 'reported' | 'none';
@@ -26,6 +27,7 @@ interface WorkflowDetailPaneProps {
   online: boolean;
   canRetry: boolean;
   onRetry: () => void;
+  onReload: () => void;
 }
 
 const errorMessage = (error: string) => (error ? `Workflow detail unavailable: ${error}` : '');
@@ -42,9 +44,10 @@ export function WorkflowDetailPane({
   online,
   canRetry,
   onRetry,
+  onReload,
 }: WorkflowDetailPaneProps) {
   const detail = useMemo<NormalizedWorkflowDetail | null>(
-    () => normalizeWorkflowDetail(runDetail?.detail) as NormalizedWorkflowDetail | null,
+    () => normalizeWorkflowDetail(runDetail?.detail, runDetail) as NormalizedWorkflowDetail | null,
     [runDetail],
   );
 
@@ -52,6 +55,21 @@ export function WorkflowDetailPane({
   const stage = runDetail?.stage ?? summary?.stage ?? '';
   const runId = runDetail?.run_id ?? summary?.run_id ?? '';
   const tasks: WorkflowTask[] = runDetail?.tasks ?? summary?.tasks ?? [];
+
+  if (tab === 'result') {
+    return (
+      <div className="wf-panel wf-result-panel" data-wf-pane="result">
+        <ResultPane
+          detail={detail}
+          loading={loading}
+          error={error}
+          online={online}
+          runId={runId}
+          onReload={onReload}
+        />
+      </div>
+    );
+  }
 
   if (tab === 'brief') {
     return (
@@ -368,6 +386,326 @@ function WorkflowLogPane({
         This log lists workflow activities and their outcomes. Raw agent transcripts are not shown here.
       </div>
     </>
+  );
+}
+
+const replyErrorMessage = (error: unknown): string => {
+  if (error instanceof WorkflowUpdateError) {
+    switch (error.code) {
+      case 'FLOWKIT_INVALID_REQUEST':
+        return error.detail || 'The reply was not valid.';
+      case 'FLOWKIT_UPDATE_FORBIDDEN':
+        return 'You are not allowed to reply to this workflow run.';
+      case 'FLOWKIT_NOT_FOUND':
+        return 'This workflow run was not found.';
+      case 'FLOWKIT_UPDATE_CONFLICT':
+        return error.detail || 'This reply conflicted with another update.';
+      case 'FLOWKIT_UPDATE_REJECTED':
+        return error.detail || 'The workflow run did not accept this reply.';
+      case 'FLOWKIT_LINKAGE_INVALID':
+        return error.detail || 'This workflow run is no longer linked to this card.';
+      case 'LOCAL_CONFIRMATION_REQUIRED':
+        return error.detail || 'Confirm local workspace editing before replying.';
+      case 'LOCAL_WORKSPACE_BUSY':
+        return error.detail || 'The local project workspace is busy. Try again shortly.';
+      case 'FLOWKIT_UNAVAILABLE':
+        return error.detail || 'The FlowKit executor is unavailable.';
+      default:
+        return error.detail || error.message || 'Workflow reply failed.';
+    }
+  }
+  return error instanceof Error ? error.message : String(error);
+};
+
+function ResultPane({
+  detail,
+  loading,
+  error,
+  online,
+  runId,
+  onReload,
+}: {
+  detail: NormalizedWorkflowDetail | null;
+  loading: boolean;
+  error: string;
+  online: boolean;
+  runId: string;
+  onReload: () => void;
+}) {
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [replyError, setReplyError] = useState<{ code: string; message: string } | null>(null);
+
+  if (loading && !detail) {
+    return <div className="ph-empty" role="status">Loading workflow result…</div>;
+  }
+  if (!detail) {
+    return (
+      <>
+        {error ? (
+          <div className="banner err" role="alert">{errorMessage(error)}</div>
+        ) : (
+          <div className="banner warn" role="status">
+            Workflow result is unavailable for this run (older backend or historical run).
+          </div>
+        )}
+        <div className="ph-empty">No stored explanation for this run</div>
+      </>
+    );
+  }
+
+  const outcome = detail.outcome ?? null;
+  const result = detail.result ?? null;
+  const steps = Array.isArray(result?.steps) ? result.steps : [];
+  const evidence = Array.isArray(result?.evidence) ? result.evidence : [];
+  const summary = typeof result?.summary === 'string' ? result.summary : '';
+  const hasExplanation = Boolean(summary || steps.length > 0 || evidence.length > 0);
+  const actions = workflowReplyActions(detail) as string[];
+  const waitId = typeof detail.waitId === 'string' ? detail.waitId : '';
+  const revision = typeof detail.revision === 'string' ? detail.revision : '';
+  const canReply = Boolean(outcome?.state === 'needs_input' && waitId && actions.length > 0);
+  const artifactState = workflowArtifactState({ detail, loading, error }) as ArtifactState;
+
+  const handleReply = async (action: string) => {
+    if (!runId || busyAction) return;
+    setBusyAction(action);
+    setReplyError(null);
+    try {
+      await updateWorkflow(runId, { action, expectedRevision: revision, waitId });
+      onReload();
+    } catch (err) {
+      if (err instanceof WorkflowUpdateError && err.code === 'FLOWKIT_UPDATE_STALE') {
+        setReplyError({
+          code: 'FLOWKIT_UPDATE_STALE',
+          message: 'This workflow run moved on while you were replying. Refreshed with the latest state.',
+        });
+        onReload();
+      } else {
+        const code = err instanceof WorkflowUpdateError ? err.code : '';
+        setReplyError({ code, message: replyErrorMessage(err) });
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  return (
+    <>
+      {error ? <div className="banner warn" role="alert">{errorMessage(error)}</div> : null}
+
+      {outcome ? (
+        <section className="wf-section wf-outcome" aria-label="Goal outcome">
+          <div className="wf-result-head">
+            <span
+              className={`wf-outcome-badge wf-tone-${outcomeTone(outcome) as string}`}
+              data-outcome-state={outcome.state}
+            >
+              {outcomeLabel(outcome) as string}
+            </span>
+            {outcome.source ? (
+              <span className="wf-outcome-meta">source <code>{outcome.source}</code></span>
+            ) : null}
+            {outcome.verified ? (
+              <span className="tag">verification · {outcome.verified}</span>
+            ) : null}
+          </div>
+          {outcome.reason ? (
+            <p className="wf-outcome-reason">{outcome.reason}</p>
+          ) : (
+            <p className="wf-outcome-reason">No reason was recorded for this outcome.</p>
+          )}
+        </section>
+      ) : (
+        <div className="banner warn" role="status">
+          Goal outcome is not recorded for this run (older backend or historical run).
+        </div>
+      )}
+
+      {replyError ? (
+        <div className="banner err" role="alert" data-error-code={replyError.code || undefined}>
+          {replyError.message}{replyError.code ? ` (${replyError.code})` : ''}
+        </div>
+      ) : null}
+
+      {canReply ? (
+        <section className="wf-section wf-reply" aria-label="Workflow reply">
+          <div className="wf-section-head">
+            <span>Your reply</span>
+          </div>
+          <p className="wf-copy">
+            Replying lets the workflow continue in this project workspace.
+          </p>
+          <div className="wf-reply-actions">
+            {actions.map((action, index) => (
+              <Button
+                key={`${action}-${index}`}
+                mini
+                variant="primary"
+                data-action={action}
+                onClick={() => void handleReply(action)}
+                disabled={!online || busyAction !== null}
+              >
+                {busyAction === action ? `Sending ${action}…` : action}
+              </Button>
+            ))}
+          </div>
+          {!online ? <div className="note">Control actions are disabled while disconnected.</div> : null}
+        </section>
+      ) : null}
+
+      {!hasExplanation ? (
+        <section className="wf-section" aria-label="Stored explanation">
+          <div className="wf-section-head"><span>Stored explanation</span></div>
+          <div className="ph-empty">No stored explanation for this run</div>
+        </section>
+      ) : (
+        <>
+          <section className="wf-section" aria-label="Final summary">
+            <div className="wf-section-head"><span>Final summary</span></div>
+            {summary ? (
+              <p className="wf-result-summary">{summary}</p>
+            ) : (
+              <div className="ph-empty">No final summary was stored for this run.</div>
+            )}
+          </section>
+
+          <section className="wf-section" aria-label="Step explanations">
+            <div className="wf-section-head">
+              <span>Step explanations</span>
+              <span className="tag">{steps.length}</span>
+            </div>
+            {steps.length === 0 ? (
+              <div className="ph-empty">No step explanations were stored for this run.</div>
+            ) : (
+              <ol className="wf-result-steps">
+                {steps.map((step, index) => (
+                  <li key={`${step.stage || 'step'}-${step.activity || index}-${index}`} className="wf-result-step">
+                    {(step.stage || step.activity || step.sessionId) ? (
+                      <div className="wf-result-step-head">
+                        {step.stage ? <span className="tag wf-result-stage">{step.stage}</span> : null}
+                        {step.activity ? <span className="tag wf-result-activity">{step.activity}</span> : null}
+                        {step.sessionId ? <code className="wf-session-code">{step.sessionId}</code> : null}
+                      </div>
+                    ) : null}
+                    {step.text ? <p className="wf-result-text">{step.text}</p> : null}
+                  </li>
+                ))}
+              </ol>
+            )}
+            <div className="note">
+              Step explanations are the agents&apos; recorded statements with their activity and session, not verified facts.
+            </div>
+          </section>
+
+          <section className="wf-section" aria-label="Evidence">
+            <div className="wf-section-head">
+              <span>Evidence</span>
+              <span className="tag">{evidence.length}</span>
+            </div>
+            {evidence.length === 0 ? (
+              <div className="ph-empty">No evidence items were stored for this run.</div>
+            ) : (
+              <ul className="wf-result-evidence">
+                {evidence.map((item, index) => (
+                  <li key={`${item}-${index}`} className="wf-result-evidence-item">
+                    <code>{item}</code>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {result?.truncated ? (
+            <div className="note">Stored explanations were truncated — showing bounded steps only.</div>
+          ) : null}
+        </>
+      )}
+
+      <ResultArtifacts detail={detail} state={artifactState} />
+
+      {detail.truncated ? (
+        <div className="note">Workflow run detail was truncated — showing the bounded latest evidence only.</div>
+      ) : null}
+    </>
+  );
+}
+
+function ResultArtifacts({
+  detail,
+  state,
+}: {
+  detail: NormalizedWorkflowDetail;
+  state: ArtifactState;
+}) {
+  if (state === 'recorded') {
+    return (
+      <section className="wf-section" aria-label="Artifacts">
+        <div className="wf-section-head">
+          <span>Artifacts</span>
+          <span className="tag">{detail.artifacts.length} recorded</span>
+        </div>
+        <div className="wf-kicker">Recorded workspace changes</div>
+        <ul className="wf-artifacts" aria-label="Recorded workflow artifacts">
+          {detail.artifacts.map((artifact, index) => (
+            <li key={`${artifact.kind}-${artifact.path}-${index}`} className="wf-artifact">
+              <span className={`tag wf-kind-${artifact.kind}`}>{artifact.kind}</span>
+              <code>{artifact.path}</code>
+            </li>
+          ))}
+        </ul>
+        <div className="note">Paths are the workspace changes recorded by tools during this run, not a live workspace scan.</div>
+      </section>
+    );
+  }
+  if (state === 'reported') {
+    const reported = detail.diagnostics?.reported_artifacts ?? [];
+    return (
+      <section className="wf-section" aria-label="Artifacts">
+        <div className="wf-section-head">
+          <span>Artifacts</span>
+          <span className="tag">reported</span>
+        </div>
+        <div className="banner warn" role="status">
+          Only model-reported artifact claims were recorded — no tool-observed, recorded file-change evidence was found for this run.
+        </div>
+        {reported.length > 0 ? (
+          <ul className="wf-artifacts" aria-label="Reported workflow artifacts">
+            {reported.map((artifact, index) => (
+              <li key={`reported-${artifact.kind}-${artifact.path}-${index}`} className="wf-artifact">
+                <span className="tag">reported</span>
+                <span className={`tag wf-kind-${artifact.kind}`}>{artifact.kind}</span>
+                <code>{artifact.path}</code>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <div className="ph-empty">No reported artifact paths are available for this run.</div>
+        )}
+        <div className="note">Model summaries are not proof of a workspace write and are kept separate from recorded evidence.</div>
+      </section>
+    );
+  }
+  if (state === 'unavailable' || state === 'error' || state === 'loading') {
+    return (
+      <section className="wf-section" aria-label="Artifacts">
+        <div className="wf-section-head"><span>Artifacts</span></div>
+        {state === 'loading' ? (
+          <div className="ph-empty" role="status">Loading workflow artifact evidence…</div>
+        ) : (
+          <div className="banner warn" role="status">Recorded artifact evidence is unavailable for this run.</div>
+        )}
+        <div className="note">Current workspace contents are not treated as proof of a historical change.</div>
+      </section>
+    );
+  }
+  return (
+    <section className="wf-section" aria-label="Artifacts">
+      <div className="wf-section-head">
+        <span>Artifacts</span>
+        <span className="tag">none</span>
+      </div>
+      <div className="ph-empty">No recorded file changes for this run — the workflow recorded no created or modified paths.</div>
+      <div className="note">Current workspace contents are not treated as proof of a historical change.</div>
+    </section>
   );
 }
 

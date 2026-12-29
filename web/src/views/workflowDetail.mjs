@@ -10,6 +10,102 @@ const cleanOptional = (value) => {
   return text.length > 0 ? text : undefined;
 };
 
+const DECIMAL_REVISION = /^(0|[1-9][0-9]*)$/;
+
+const OUTCOME_STATES = new Set([
+  'in_progress',
+  'needs_input',
+  'succeeded',
+  'unsuccessful',
+  'cancelled',
+  'execution_error',
+]);
+
+const VERIFIED_STATES = new Set(['none', 'reported', 'recorded', 'unavailable']);
+
+const OUTCOME_LABELS = {
+  in_progress: 'In progress',
+  needs_input: 'Needs input',
+  succeeded: 'Succeeded',
+  unsuccessful: 'Unsuccessful',
+  cancelled: 'Cancelled',
+  execution_error: 'Execution error',
+};
+
+const OUTCOME_TONES = {
+  in_progress: 'info',
+  needs_input: 'warn',
+  succeeded: 'ok',
+  unsuccessful: 'warn',
+  cancelled: 'muted',
+  execution_error: 'bad',
+};
+
+const outcomeStateOf = (value) => (isObject(value) ? cleanString(value.state) : cleanString(value));
+
+/** Human-readable label for a goal outcome state (or normalised outcome object). */
+export function outcomeLabel(value) {
+  return OUTCOME_LABELS[outcomeStateOf(value)] ?? 'Unknown';
+}
+
+/** Visual tone token for a goal outcome state (or normalised outcome object). */
+export function outcomeTone(value) {
+  return OUTCOME_TONES[outcomeStateOf(value)] ?? 'muted';
+}
+
+const normalizeOutcome = (value) => {
+  if (!isObject(value)) return null;
+  const state = cleanString(value.state);
+  if (!OUTCOME_STATES.has(state)) return null;
+  const verified = typeof value.verified === 'string' && VERIFIED_STATES.has(value.verified)
+    ? value.verified
+    : 'unavailable';
+  return {
+    state,
+    reason: cleanString(value.reason),
+    source: cleanString(value.source),
+    verified,
+  };
+};
+
+const normalizeResultStep = (value) => {
+  if (!isObject(value)) return null;
+  const stage = cleanString(value.stage);
+  const activity = cleanString(value.activity);
+  const sessionId = cleanOptional(value.sessionId) ?? cleanOptional(value.session_id) ?? '';
+  const text = typeof value.text === 'string' ? value.text.trim() : '';
+  if (!stage && !activity && !sessionId && !text) return null;
+  return { stage, activity, sessionId, text };
+};
+
+const normalizeResult = (value) => {
+  if (!isObject(value)) return null;
+  const summary = cleanOptional(value.summary) ?? null;
+  const steps = (Array.isArray(value.steps) ? value.steps : [])
+    .map(normalizeResultStep)
+    .filter(Boolean);
+  const evidence = (Array.isArray(value.evidence) ? value.evidence : [])
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter(Boolean);
+  return {
+    summary,
+    steps,
+    evidence,
+    truncated: value.truncated === true,
+  };
+};
+
+const normalizeRevision = (value) => (
+  typeof value === 'string' && DECIMAL_REVISION.test(value) ? value : null
+);
+
+const normalizeWaitActions = (value) => {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter(Boolean);
+};
+
 const normalizeBrief = (value) => {
   const brief = isObject(value) ? value : {};
   return {
@@ -83,10 +179,34 @@ const normalizeDiagnostics = (value) => {
   };
 };
 
-/** Normalize an optional workflow run detail payload; returns null when the backend omitted it. */
-export function normalizeWorkflowDetail(raw) {
+/**
+ * Normalize an optional workflow run detail payload; returns null when the backend omitted it.
+ * Goal outcome/result may arrive inside `detail` or alongside it on the response; the second
+ * argument lets the drawer pass the outer response without changing older callers.
+ */
+export function normalizeWorkflowDetail(raw, outer) {
   if (!isObject(raw)) return null;
-  const transitions = (Array.isArray(raw.transitions) ? raw.transitions : [])
+  const outerObject = isObject(outer) ? outer : {};
+  let body = raw;
+  let fallback = outerObject;
+  if (
+    isObject(raw.detail)
+    && !Object.prototype.hasOwnProperty.call(raw, 'brief')
+    && !Object.prototype.hasOwnProperty.call(raw, 'transitions')
+    && !Object.prototype.hasOwnProperty.call(raw, 'activities')
+    && !Object.prototype.hasOwnProperty.call(raw, 'artifacts')
+  ) {
+    body = raw.detail;
+    fallback = raw;
+  }
+  const pick = (camel, snake) => {
+    if (Object.prototype.hasOwnProperty.call(body, camel)) return body[camel];
+    if (snake && Object.prototype.hasOwnProperty.call(body, snake)) return body[snake];
+    if (Object.prototype.hasOwnProperty.call(fallback, camel)) return fallback[camel];
+    if (snake && Object.prototype.hasOwnProperty.call(fallback, snake)) return fallback[snake];
+    return undefined;
+  };
+  const transitions = (Array.isArray(body.transitions) ? body.transitions : [])
     .map(normalizeTransition)
     .filter(Boolean)
     .map((transition, index) => ({
@@ -94,19 +214,68 @@ export function normalizeWorkflowDetail(raw) {
       sequence: transition.sequence === null ? index + 1 : transition.sequence,
     }))
     .sort((a, b) => (a.sequence - b.sequence) || 0);
-  const activities = (Array.isArray(raw.activities) ? raw.activities : [])
+  const activities = (Array.isArray(body.activities) ? body.activities : [])
     .map(normalizeActivity)
     .filter(Boolean);
-  const artifacts = (Array.isArray(raw.artifacts) ? raw.artifacts : [])
+  const artifacts = (Array.isArray(body.artifacts) ? body.artifacts : [])
     .map(normalizeArtifact)
     .filter(Boolean);
+  const waitId = cleanOptional(pick('waitId', 'wait_id')) ?? null;
   return {
-    brief: normalizeBrief(raw.brief),
+    brief: normalizeBrief(body.brief),
     transitions,
     activities,
     artifacts,
-    truncated: raw.truncated === true,
-    diagnostics: normalizeDiagnostics(raw.diagnostics),
+    truncated: body.truncated === true,
+    diagnostics: normalizeDiagnostics(body.diagnostics),
+    outcome: normalizeOutcome(pick('outcome')),
+    result: normalizeResult(pick('result')),
+    revision: normalizeRevision(pick('revision')),
+    waitId,
+    waitActions: waitId ? normalizeWaitActions(pick('waitActions', 'wait_actions')) : [],
+  };
+}
+
+/** Result is the default workflow tab once the goal outcome is settled, not in_progress. */
+export function workflowDefaultsToResult(detail) {
+  const state = isObject(detail?.outcome) ? cleanString(detail.outcome.state) : '';
+  return Boolean(OUTCOME_STATES.has(state) && state !== 'in_progress');
+}
+
+/** Declared human actions for a needs_input wait; empty unless waitId and actions are present. */
+export function workflowReplyActions(detail) {
+  if (!isObject(detail)) return [];
+  const outcome = isObject(detail.outcome) ? detail.outcome : null;
+  if (!outcome || cleanString(outcome.state) !== 'needs_input') return [];
+  const waitId = cleanOptional(detail.waitId) ?? cleanOptional(detail.wait_id);
+  if (!waitId) return [];
+  return normalizeWaitActions(detail.waitActions ?? detail.wait_actions);
+}
+
+/**
+ * Pure request builder for POST /api/workflows/:runId/update.
+ * `confirm_local` is always true: the UI states that the reply continues in this
+ * project workspace before the user clicks.
+ */
+export function buildWorkflowReplyRequest(input) {
+  const value = isObject(input) ? input : {};
+  const action = cleanString(value.action);
+  const operationId = cleanString(value.operationId);
+  const waitId = cleanString(value.waitId);
+  const revisionSource = value.expectedRevision ?? value.revision;
+  const expectedRevision = typeof revisionSource === 'string' ? revisionSource.trim() : '';
+  if (!action || !operationId || !waitId || !expectedRevision) {
+    throw new Error('workflow reply requires action, operationId, expectedRevision, and waitId');
+  }
+  if (!DECIMAL_REVISION.test(expectedRevision)) {
+    throw new Error('workflow reply expectedRevision must be a decimal string');
+  }
+  return {
+    action,
+    operationId,
+    expectedRevision,
+    waitId,
+    confirm_local: true,
   };
 }
 

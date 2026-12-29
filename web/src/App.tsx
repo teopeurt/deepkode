@@ -63,7 +63,7 @@ function parseHash() {
   if (hashPid) {
     const requested = params.view ? (LEGACY_VIEW[params.view] ?? params.view) : undefined;
     const view = requested && VIEW_ITEMS.some((v) => v.id === requested) ? (requested as ViewId) : 'workflow';
-    const tab = (['comments', 'brief', 'artifact', 'session', 'trajectory', 'log'].includes(params.tab || '')
+    const tab = (['comments', 'brief', 'artifact', 'session', 'trajectory', 'log', 'result'].includes(params.tab || '')
       ? (params.tab === 'session' ? 'trajectory' : params.tab) : 'comments') as DrawerTab;
     useUi.getState().setRoute({ pid: hashPid, view, openId: params.open || null, tab, sessionId: params.t || null });
     const { pendingProjects } = useUi.getState();

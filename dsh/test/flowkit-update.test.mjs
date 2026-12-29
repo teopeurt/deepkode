@@ -292,6 +292,84 @@ test('GET does not issue a waitId for a non-owner pending role or a non-human ph
   }
 });
 
+// ---------- revision and declared wait actions on GET ----------
+
+test('GET exposes the canonical revision and declared human waitActions exactly with a waitId', async () => {
+  const client = fakeClient({ status: [{ run: waitingRun({ revision: 12 }) }] });
+  const fixture = makeFixture({ client });
+  try {
+    const routes = bootApi(fixture);
+    const got = await callRoute(routes, 'GET', '/api/workflows/wf-wait');
+    assert.equal(got.status, 200);
+    assert.equal(got.body.revision, '12');
+    assert.equal(got.body.workflow.revision, 12);
+    assert.deepEqual(got.body.waitActions, ['approve', 'deny']);
+    assert.deepEqual(got.body.wait_actions, ['approve', 'deny']);
+    assert.equal(Object.prototype.hasOwnProperty.call(got.body.detail.outcome, 'waitActions'), false);
+    assert.equal(got.body.detail.outcome.state, 'needs_input');
+    assert.equal(got.raw.includes('callback-token'), false);
+
+    for (const run of [
+      waitingRun({ status: 'Running', phase: 'entry', revision: 7 }),
+      waitingRun({ phase: 'entry', revision: 7 }),
+      waitingRun({ pendingRole: 'human-approver', revision: 7 }),
+    ]) {
+      const one = makeFixture({ client: fakeClient({ status: [{ run }] }) });
+      try {
+        const view = await one.flowkit.getWorkflow('wf-wait');
+        assert.equal(view.revision, '7');
+        assert.equal(view.waitId, undefined);
+        assert.equal(Object.prototype.hasOwnProperty.call(view, 'waitActions'), false);
+        assert.equal(Object.prototype.hasOwnProperty.call(view, 'wait_actions'), false);
+      } finally {
+        await one.cleanup();
+      }
+    }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('waitActions resolves global and stage-local human actions through the pinned template', async () => {
+  const template = {
+    id: 'deepkode-engineering',
+    version: 1,
+    roles: ['system'],
+    initialStage: 'gate',
+    actions: {
+      approve: { to: 'approved' },
+      deny: { to: 'denied', kind: 'human' },
+      run: { to: 'approved', kind: 'system' },
+    },
+    stages: {
+      gate: {
+        pendingRole: 'owner',
+        actions: {
+          approve: { to: 'approved', kind: 'human' },
+          skip: { to: 'approved', kind: 'system' },
+        },
+        disabledGlobalActions: ['deny'],
+      },
+      approved: { final: true },
+      denied: { final: true },
+    },
+  };
+  const client = fakeClient({ status: [{ run: waitingRun({ stage: 'gate', revision: 3 }) }] });
+  const fixture = makeFixture({
+    client,
+    context: { projectId: 'p-1', cardId: 'c-1', organizationId: 'p-1', workflowTemplate: template },
+  });
+  try {
+    const view = await fixture.flowkit.getWorkflow('wf-wait');
+    assert.ok(view.waitId);
+    assert.equal(view.revision, '3');
+    assert.deepEqual(view.waitActions, ['approve']);
+    assert.deepEqual(view.wait_actions, ['approve']);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 // ---------- service update happy path / replay ----------
 
 test('updateWorkflow sends trusted linkage and token to Update and persists the returned snapshot', async () => {
