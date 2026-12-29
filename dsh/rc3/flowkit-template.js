@@ -11,6 +11,19 @@
 // plain text with declared {{variable}} placeholders; tool capability is fixed
 // by the host handler (branch_task gets the scoped workspace read/write tools;
 // every other step stays text-only).
+import { createRequire } from 'node:module'
+
+// flowkit-definition.js imports this module for template defaults, so load its
+// action resolver lazily instead of creating an initialization cycle. This
+// relies on require(esm), which needs Node >= 22.12 (the repo pins 24.x).
+const requireFromHere = createRequire(import.meta.url)
+let resolveWorkflowActionFn = null
+function resolveActionAtStage(definition, stage, action) {
+  if (!resolveWorkflowActionFn) {
+    resolveWorkflowActionFn = requireFromHere('./flowkit-definition.js').resolveWorkflowAction
+  }
+  return resolveWorkflowActionFn(definition, stage, action)
+}
 
 export const DEFAULT_TASK_AGENTS = Object.freeze(['coder', 'tester'])
 export const DEFAULT_MAX_PLAN_TASKS = 8
@@ -197,6 +210,7 @@ const ACTIVITY_KEYS = new Set(['triage', 'assess_code', 'engineering'])
 const RULE_KEYS = new Set(['routeTriage', 'routeAssess', 'allTasksCompleted'])
 
 const BASE_ACTIVITY_FIELDS = new Set(['label', 'taskType', 'prompt', 'model', 'maxTurns', 'timeoutMs'])
+const MODEL_FIELDS = new Set(['provider', 'model'])
 const ASSESS_FIELDS = new Set([...BASE_ACTIVITY_FIELDS, 'maxRounds'])
 const PLAN_FIELDS = new Set([...BASE_ACTIVITY_FIELDS, 'agents', 'maxTasks'])
 const BRANCH_FIELDS = new Set(['label', 'taskType', 'prompts', 'model', 'maxTurns', 'timeoutMs'])
@@ -209,6 +223,11 @@ function mergeSpec(defaults, value) {
   return { ...clone(defaults), ...clone(value) }
 }
 
+function dropLegacyEmptyModel(spec) {
+  if (isPlainObject(spec) && spec.model === '') delete spec.model
+  return spec
+}
+
 /**
  * Resolve an authored template to a complete one for execution. Missing
  * activities/rules (portable-only saved templates, historical runs) inherit
@@ -219,16 +238,16 @@ export function normalizeWorkflowTemplate(definition) {
   const activities = isPlainObject(input.activities) ? input.activities : {}
   const rules = isPlainObject(input.rules) ? input.rules : {}
 
-  const triage = mergeSpec(DEFAULT_WORKFLOW_ACTIVITIES.triage, activities.triage)
-  const assess = mergeSpec(DEFAULT_WORKFLOW_ACTIVITIES.assess_code, activities.assess_code)
+  const triage = dropLegacyEmptyModel(mergeSpec(DEFAULT_WORKFLOW_ACTIVITIES.triage, activities.triage))
+  const assess = dropLegacyEmptyModel(mergeSpec(DEFAULT_WORKFLOW_ACTIVITIES.assess_code, activities.assess_code))
   const engInput = isPlainObject(activities.engineering) ? activities.engineering : {}
   const engDefault = DEFAULT_WORKFLOW_ACTIVITIES.engineering
-  const plan = mergeSpec(engDefault.plan, engInput.plan)
-  const branch = mergeSpec(engDefault.branchTask, engInput.branchTask)
+  const plan = dropLegacyEmptyModel(mergeSpec(engDefault.plan, engInput.plan))
+  const branch = dropLegacyEmptyModel(mergeSpec(engDefault.branchTask, engInput.branchTask))
   if (isPlainObject(engInput.branchTask) && hasOwn(engInput.branchTask, 'prompts')) branch.prompts = clone(engInput.branchTask.prompts)
   else branch.prompts = clone(engDefault.branchTask.prompts)
   if (Array.isArray(plan.agents)) plan.agents = [...plan.agents]
-  const synthesize = mergeSpec(engDefault.synthesize, engInput.synthesize)
+  const synthesize = dropLegacyEmptyModel(mergeSpec(engDefault.synthesize, engInput.synthesize))
 
   const routeTriage = mergeSpec(DEFAULT_WORKFLOW_RULES.routeTriage, rules.routeTriage)
   if (isPlainObject(rules.routeTriage) && hasOwn(rules.routeTriage, 'mapping')) routeTriage.mapping = clone(rules.routeTriage.mapping)
@@ -327,10 +346,21 @@ function checkInteger(value, path, min, max) {
   }
 }
 
+function checkModel(value, path) {
+  if (typeof value === 'string') {
+    checkString(value, path, { max: 200 })
+    return
+  }
+  if (!isPlainObject(value)) invalid(`${path} must be a string or { provider, model }`)
+  checkKeys(value, MODEL_FIELDS, path)
+  checkString(value.provider, `${path}.provider`, { required: true, max: 200 })
+  checkString(value.model, `${path}.model`, { required: true, max: 200 })
+}
+
 function checkCommonActivity(spec, path, { maxTurns = 20 } = {}) {
   if (hasOwn(spec, 'label')) checkString(spec.label, `${path}.label`, { max: 80 })
   checkString(spec.taskType, `${path}.taskType`, { required: true, max: 80 })
-  checkString(spec.model ?? '', `${path}.model`, { max: 200 })
+  if (hasOwn(spec, 'model')) checkModel(spec.model, `${path}.model`)
   checkInteger(spec.maxTurns, `${path}.maxTurns`, 1, maxTurns)
   checkInteger(spec.timeoutMs, `${path}.timeoutMs`, 1000, MAX_TIMEOUT_MS)
 }
@@ -341,16 +371,36 @@ function checkAgentName(value, path) {
   }
 }
 
-function checkRouteMapping(mapping, path, actionNames) {
+function stagesReferencingRule(definition, ruleName) {
+  const stages = []
+  if (!isPlainObject(definition?.stages)) return stages
+  for (const [stageName, stage] of Object.entries(definition.stages)) {
+    if (!isPlainObject(stage) || !Array.isArray(stage.entry)) continue
+    const referenced = stage.entry.some((step) => isPlainObject(step) && (
+      (step.kind === 'rule' && step.ref === ruleName)
+      || (step.kind === 'orchestrate' && step.decide === ruleName)
+    ))
+    if (referenced) stages.push(stageName)
+  }
+  return stages
+}
+
+function checkRouteMapping(mapping, path, actionNames, { definition, ruleName } = {}) {
   if (!isPlainObject(mapping)) invalid(`${path} must be a plain object`)
   const entries = Object.entries(mapping)
   if (entries.length === 0) invalid(`${path} must map at least one output value to an action`)
   if (entries.length > 32) invalid(`${path} has more than 32 mappings`)
+  const stages = stagesReferencingRule(definition, ruleName)
   for (const [key, value] of entries) {
     if (typeof key !== 'string' || key.length === 0) invalid(`${path} has an empty output key`)
     if (typeof value !== 'string' || value.trim().length === 0) invalid(`${path}.${key} must be a non-empty action name`)
     if (value.length > 80) invalid(`${path}.${key} exceeds 80 characters`)
     if (!actionNames.has(value)) invalid(`${path}.${key} targets unknown action '${value}'`)
+    for (const stage of stages) {
+      if (resolveActionAtStage(definition, stage, value) === null) {
+        invalid(`${path}.${key} targets action '${value}' which is not legal at stage '${stage}'`)
+      }
+    }
   }
 }
 
@@ -473,7 +523,7 @@ export function validateWorkflowActivityRules(definition) {
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(routeTriage.source)) {
     invalid('rules.routeTriage.source must be a dotted fact path like triage.route')
   }
-  checkRouteMapping(routeTriage.mapping, 'rules.routeTriage.mapping', actionNames)
+  checkRouteMapping(routeTriage.mapping, 'rules.routeTriage.mapping', actionNames, { definition, ruleName: 'routeTriage' })
 
   const routeAssess = normalized.rules.routeAssess
   checkKeys(routeAssess, ROUTE_RULE_FIELDS, 'rules.routeAssess')
@@ -482,7 +532,7 @@ export function validateWorkflowActivityRules(definition) {
   if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(routeAssess.source)) {
     invalid('rules.routeAssess.source must be a dotted fact path like assess.verdict')
   }
-  checkRouteMapping(routeAssess.mapping, 'rules.routeAssess.mapping', actionNames)
+  checkRouteMapping(routeAssess.mapping, 'rules.routeAssess.mapping', actionNames, { definition, ruleName: 'routeAssess' })
 
   const allTasks = normalized.rules.allTasksCompleted
   checkKeys(allTasks, TASK_RULE_FIELDS, 'rules.allTasksCompleted')

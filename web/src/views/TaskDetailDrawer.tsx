@@ -28,6 +28,7 @@ import type { KbNoteRow } from '../api/client';
 const TABS: { id: DrawerTab; label: string }[] = [
   { id: 'comments', label: 'Comments' },
   { id: 'brief', label: 'Brief' },
+  { id: 'result', label: 'Result' },
   { id: 'artifact', label: 'Artifacts' },
   { id: 'trajectory', label: 'Trajectory' },
   { id: 'log', label: 'Log' },
@@ -39,7 +40,7 @@ const WF_TERMINAL = new Set(['Completed', 'Failed', 'Cancelled', 'Terminated']);
 // @ts-expect-error pure board module ships no type declarations
 import { canRetryWorkflow, workflowPill } from './workflowBoard.mjs';
 // @ts-expect-error pure helper ships no type declarations
-import { workflowDetailMatches, hasValidSessionTarget } from './workflowDetail.mjs';
+import { workflowDetailMatches, hasValidSessionTarget, normalizeWorkflowDetail, workflowDefaultsToResult } from './workflowDetail.mjs';
 
 export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string }) {
   const tab = useUi((s) => s.tab);
@@ -113,6 +114,8 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
   const [wfState, setWfState] = useState<{ runId: string; detail: WorkflowRunDetail | null; loading: boolean; error: string } | null>(null);
   const [wfReload, setWfReload] = useState(0);
   const [retryCardId, setRetryCardId] = useState<string | null>(null);
+  const userChoseTabRef = useRef(false);
+  const autoResultRunRef = useRef<string | null>(null);
 
   // Keep the REST workflow summary separate: lightweight project refreshes can
   // replace the projected card with one that does not carry workflow metadata.
@@ -176,19 +179,48 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
   const wfError = wfSummaryReloading ? '' : (wfForRun?.error ?? '');
   const wfLoading = Boolean(wfRunId) && (wfSummaryReloading || !wfForRun || wfForRun.loading);
 
+  useEffect(() => {
+    userChoseTabRef.current = false;
+    autoResultRunRef.current = null;
+  }, [cardId]);
+
+  // In workflow mode a settled outcome opens Result by default; an explicit tab
+  // choice (click, keyboard, or hash) is never overridden. Ordinary drawers stay put.
+  useEffect(() => {
+    const workflowView = Boolean(wfSummary) || card?.kind === 'workflow';
+    if (!workflowView || !wfDetail || !wfRunId) return;
+    if (autoResultRunRef.current === wfRunId) return;
+    if (userChoseTabRef.current) {
+      autoResultRunRef.current = wfRunId;
+      return;
+    }
+    if (tab !== 'comments' && tab !== 'result') {
+      userChoseTabRef.current = true;
+      autoResultRunRef.current = wfRunId;
+      return;
+    }
+    const normalized = normalizeWorkflowDetail(wfDetail.detail, wfDetail);
+    if (!normalized || !workflowDefaultsToResult(normalized)) return;
+    autoResultRunRef.current = wfRunId;
+    if (tab === 'result') return;
+    useUi.getState().setRoute({ tab: 'result' });
+    writeHash(pid, useUi.getState().view, cardId, 'result');
+  }, [wfSummary, wfDetail, wfRunId, card?.kind, tab, pid, cardId]);
+
   const setTab = (t: DrawerTab) => {
+    userChoseTabRef.current = true;
     useUi.getState().setRoute({ tab: t });
     writeHash(pid, useUi.getState().view, cardId, t);
   };
   const onTabKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>, index: number) => {
     let next: number | null = null;
-    if (e.key === 'ArrowRight') next = (index + 1) % TABS.length;
-    else if (e.key === 'ArrowLeft') next = (index - 1 + TABS.length) % TABS.length;
+    if (e.key === 'ArrowRight') next = (index + 1) % visibleTabs.length;
+    else if (e.key === 'ArrowLeft') next = (index - 1 + visibleTabs.length) % visibleTabs.length;
     else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = TABS.length - 1;
+    else if (e.key === 'End') next = visibleTabs.length - 1;
     if (next === null) return;
     e.preventDefault();
-    setTab(TABS[next].id);
+    setTab(visibleTabs[next].id);
     const buttons = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
     buttons?.[next]?.focus();
   };
@@ -218,6 +250,8 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
 
   if (!card) return <aside id="drawer" />;
   const workflowMode = Boolean(wfSummary) || card.kind === 'workflow';
+  // Result is a workflow-only section; ordinary DSH tasks keep their tab set.
+  const visibleTabs = workflowMode ? TABS : TABS.filter((t) => t.id !== 'result');
   const wfStatusRaw = wfDetail?.status ?? wfSummary?.status ?? '';
   const wfStageRaw = wfDetail?.stage ?? wfSummary?.stage ?? '';
   const wfPill = workflowPill(wfStatusRaw) as { status: PillStatus; label: string };
@@ -319,9 +353,14 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
           online={online}
           canRetry={wfCanRetry}
           onRetry={() => setRetryCardId(cardId)}
+          onReload={() => {
+            setWfReload((n) => n + 1);
+            void useProjection.getState().loadCard(cardId);
+          }}
         />
       );
     }
+    if (tab === 'result') return renderComments();
     if (tab === 'comments') return renderComments();
     if (tab === 'brief') {
       // Brief = the actual assembly snapshot (metrics.brief_snapshot: the KB hit list at execution start)
@@ -633,7 +672,7 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
       ) : null}
 
       <div className="tabs" role="tablist" aria-label="Detail sections">
-        {TABS.map((t, index) => {
+        {visibleTabs.map((t, index) => {
           const active = tab === t.id;
           return (
             <button

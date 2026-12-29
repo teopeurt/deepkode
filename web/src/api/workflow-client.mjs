@@ -8,6 +8,7 @@
 // fetchImpl/base are injectable for tests; defaults are global fetch and '/api'.
 
 const DEFAULT_BASE = '/api';
+const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 /** Strip trailing slashes so 'http://host:3081/api/' and '/api' agree. */
 function normalizeBase(base) {
@@ -62,6 +63,39 @@ export function getWorkflowRequest(runId, { fetchImpl, base } = {}) {
 /** POST /api/workflows/:runId/cancel — cancel the run and fence late work → {ok:true}. */
 export function cancelWorkflowRequest(runId, { fetchImpl, base } = {}) {
   return request('POST', `/workflows/${encodeURIComponent(runId)}/cancel`, { fetchImpl, base });
+}
+
+/**
+ * POST /api/workflows/:runId/update — owner human reply.
+ * Success → {ok, run_id, status, stage, workflow, detail, waitId?}.
+ * Non-2xx → Error carrying status, code and detail for inline typed handling.
+ */
+export async function updateWorkflowRequest(runId, body, { fetchImpl, base } = {}) {
+  const fetchFn = fetchImpl || fetch;
+  const res = await fetchFn(normalizeBase(base) + `/workflows/${encodeURIComponent(runId)}/update`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body ?? {}),
+  });
+  const text = await res.text().catch(() => '');
+  let parsed = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = {};
+  }
+  if (!res.ok) {
+    const code = isObject(parsed) && typeof parsed.code === 'string' ? parsed.code : '';
+    const detail = isObject(parsed) && typeof parsed.error === 'string'
+      ? parsed.error
+      : (res.statusText || 'Request failed');
+    const err = new Error(`${res.status} ${detail}${code ? ` (${code})` : ''}`);
+    err.status = res.status;
+    err.code = code;
+    err.detail = detail;
+    throw err;
+  }
+  return parsed;
 }
 
 /** GET /api/workflow-definition — the active definition template envelope
