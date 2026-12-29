@@ -106,7 +106,9 @@ export async function createCard(pid: string, input: CreateCardInput): Promise<{
 // The wire contract lives in workflow-client.mjs (dependency-free JS, exercised by
 // node --test with a stubbed fetch); these typed wrappers are the surface the UI imports.
 // @ts-expect-error workflow-client.mjs ships no type declarations (allowJs is off by design)
-import { startWorkflowRequest, getWorkflowRequest, cancelWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
+import { startWorkflowRequest, getWorkflowRequest, cancelWorkflowRequest, updateWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
+// @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
+import { buildWorkflowReplyRequest } from '../views/workflowDetail.mjs';
 
 /** One branch/plan task row from a FlowKit run snapshot (tolerant: FlowKit owns the shape). */
 export interface WorkflowTask {
@@ -162,6 +164,38 @@ export interface WorkflowReportedArtifact {
   provenance?: string;
 }
 
+/** Goal outcome separates engine completion from whether the goal succeeded. */
+export type WorkflowOutcomeState =
+  | 'in_progress'
+  | 'needs_input'
+  | 'succeeded'
+  | 'unsuccessful'
+  | 'cancelled'
+  | 'execution_error';
+
+export type WorkflowOutcomeVerified = 'none' | 'reported' | 'recorded' | 'unavailable';
+
+export interface WorkflowOutcome {
+  state: WorkflowOutcomeState;
+  reason: string;
+  source: string;
+  verified: WorkflowOutcomeVerified;
+}
+
+export interface WorkflowResultStep {
+  stage: string;
+  activity: string;
+  sessionId: string;
+  text: string;
+}
+
+export interface WorkflowResult {
+  summary: string | null;
+  steps: WorkflowResultStep[];
+  evidence: string[];
+  truncated: boolean;
+}
+
 /** Server diagnostics for workflow evidence completeness (optional in older backends). */
 export interface WorkflowRunDetailDiagnostics {
   artifacts_status?: 'recorded' | 'reported' | 'unavailable' | 'none';
@@ -178,6 +212,13 @@ export interface WorkflowRunDetailDetail {
   artifacts: WorkflowRunArtifact[];
   truncated: boolean;
   diagnostics?: WorkflowRunDetailDiagnostics;
+  outcome?: WorkflowOutcome | null;
+  result?: WorkflowResult | null;
+  revision?: string | null;
+  waitId?: string | null;
+  wait_id?: string | null;
+  waitActions?: string[];
+  wait_actions?: string[];
 }
 
 /** GET /api/workflows/:runId —— Deepkode linkage + latest FlowKit snapshot (stage/status/tasks). */
@@ -187,6 +228,13 @@ export interface WorkflowRunDetail extends WorkflowSummary {
   workflow?: Record<string, unknown>;
   /** Run-pinned brief, recorded transitions, activities, sessions, and artifacts. */
   detail?: WorkflowRunDetailDetail;
+  outcome?: WorkflowOutcome | null;
+  result?: WorkflowResult | null;
+  revision?: string | null;
+  waitId?: string | null;
+  wait_id?: string | null;
+  waitActions?: string[];
+  wait_actions?: string[];
 }
 
 /** POST /api/projects/:pid/workflows body (local mode requires confirm_local). */
@@ -212,6 +260,61 @@ export function getWorkflow(runId: string): Promise<WorkflowRunDetail> {
 export async function cancelWorkflow(runId: string): Promise<boolean> {
   const r = (await cancelWorkflowRequest(runId)) as { ok?: boolean };
   return r.ok === true;
+}
+
+export interface WorkflowUpdateInput {
+  action: string;
+  expectedRevision: string;
+  waitId: string;
+}
+
+export interface WorkflowUpdateResponse {
+  ok: boolean;
+  run_id?: string;
+  status?: string;
+  stage?: string;
+  workflow?: Record<string, unknown>;
+  detail?: WorkflowRunDetailDetail;
+  waitId?: string;
+  wait_id?: string;
+  [k: string]: unknown;
+}
+
+export class WorkflowUpdateError extends Error {
+  readonly code: string;
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(code: string, message: string, status: number, detail: string) {
+    super(message);
+    this.name = 'WorkflowUpdateError';
+    this.code = code;
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+/** POST /api/workflows/:runId/update —— owner reply; generates a fresh operationId per click. */
+export async function updateWorkflow(runId: string, input: WorkflowUpdateInput): Promise<WorkflowUpdateResponse> {
+  const body = buildWorkflowReplyRequest({
+    action: input.action,
+    operationId: crypto.randomUUID(),
+    expectedRevision: input.expectedRevision,
+    waitId: input.waitId,
+  }) as Record<string, unknown>;
+  try {
+    return (await updateWorkflowRequest(runId, body)) as WorkflowUpdateResponse;
+  } catch (error) {
+    if (error && typeof error === 'object') {
+      const err = error as { code?: unknown; status?: unknown; message?: unknown; detail?: unknown };
+      const code = typeof err.code === 'string' ? err.code : '';
+      const status = typeof err.status === 'number' ? err.status : 0;
+      const detail = typeof err.detail === 'string' ? err.detail : '';
+      const message = typeof err.message === 'string' ? err.message : 'Workflow update failed';
+      throw new WorkflowUpdateError(code, message, status, detail);
+    }
+    throw error;
+  }
 }
 
 // ---------- Workflow definition template (editable; edits apply to NEW runs only) ----------

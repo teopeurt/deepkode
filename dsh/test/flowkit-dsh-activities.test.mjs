@@ -26,7 +26,7 @@ function fakeAgent(sid, behaviors) {
     get lastError() { return state.lastError },
     prompts: [],
     session: { readEvents: async () => [...events] },
-    model: { select() {}, current() { return null } },
+    model: { selections: [], select(route) { this.selections.push(route) }, current() { return null } },
     cancel(reason) { state.status = 'cancelled'; agent.cancelReason = reason },
     whenIdle: () => Promise.resolve(),
     followup(message) {
@@ -128,14 +128,22 @@ function makeHarness({ localMode = false, behaviors, maxAssessRounds = 3 } = {})
     get() { return null },
   }
   const provided = {}
+  const modelCatalogCalls = []
+  const llm = {
+    isModelInCatalog: async (provider, model) => {
+      modelCatalogCalls.push([provider, model])
+      return true
+    },
+  }
   const ctx = {
     agents,
     sessions: { flush: async () => true },
+    llm,
     get(name) {
       return ({
         deepkodeBoard: board,
         deepkodeStorage: { storage },
-        llm: { isModelInCatalog: async () => true },
+        llm,
       })[name] ?? null
     },
     provide(name, service) { provided[name] = service },
@@ -173,10 +181,12 @@ function makeHarness({ localMode = false, behaviors, maxAssessRounds = 3 } = {})
     workspace,
     storage,
     board,
+    ctx,
     created,
     tasks,
     activities,
     subject,
+    modelCatalogCalls,
     context,
     cleanup() {
       storage.close()
@@ -256,6 +266,76 @@ test('a turn/end provider error with no assistant text surfaces the real cause',
     assert.equal(result.retryable, false)
     assert.match(result.error, /no API key for provider route/)
     assert.match(result.error, /deepseek-official/)
+  } finally {
+    h.cleanup()
+  }
+})
+
+// ---------- 1b. template model overrides reach model routing ----------
+
+test('a template model string resolves against the project route and reaches modelIsConfigured as a route', async () => {
+  const h = makeHarness()
+  try {
+    h.storage.setConfig('p-1', 'default_model', JSON.stringify({ provider: 'deepseek-official', model: 'deepseek-chat' }))
+    const result = await h.activities['kernel.system_step']({
+      context: h.context({ workflowTemplate: { activities: { triage: { model: 'deepseek-reasoner' } } } }),
+      input: { ref: 'triage' },
+    })
+    assert.equal(result.ok, true, result.error)
+    assert.deepEqual(h.modelCatalogCalls, [['deepseek-official', 'deepseek-reasoner']])
+    assert.deepEqual(h.created[0].model.selections, [{ provider: 'deepseek-official', model: 'deepseek-reasoner' }])
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a template model string can use the subject model selection as the provider base', async () => {
+  const h = makeHarness()
+  try {
+    const subject = { ...h.subject, modelSelection: { provider: 'subject-provider', model: 'subject-model' } }
+    const result = await h.activities['kernel.system_step']({
+      context: h.context({
+        subject,
+        workflowTemplate: { activities: { triage: { model: 'override-model' } } },
+      }),
+      input: { ref: 'triage' },
+    })
+    assert.equal(result.ok, true, result.error)
+    assert.deepEqual(h.modelCatalogCalls, [['subject-provider', 'override-model']])
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('a template {provider, model} override is used as-is for modelIsConfigured', async () => {
+  const h = makeHarness()
+  try {
+    h.storage.setConfig('p-1', 'default_model', JSON.stringify({ provider: 'deepseek-official', model: 'deepseek-chat' }))
+    const result = await h.activities['kernel.system_step']({
+      context: h.context({
+        workflowTemplate: { activities: { triage: { model: { provider: 'openrouter', model: 'anthropic/claude' } } } },
+      }),
+      input: { ref: 'triage' },
+    })
+    assert.equal(result.ok, true, result.error)
+    assert.deepEqual(h.modelCatalogCalls, [['openrouter', 'anthropic/claude']])
+    assert.deepEqual(h.created[0].model.selections, [{ provider: 'openrouter', model: 'anthropic/claude' }])
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('an empty legacy model string means no override and falls back to the project route', async () => {
+  const h = makeHarness()
+  try {
+    h.storage.setConfig('p-1', 'default_model', JSON.stringify({ provider: 'deepseek-official', model: 'deepseek-chat' }))
+    const result = await h.activities['kernel.system_step']({
+      context: h.context({ workflowTemplate: { activities: { triage: { model: '' } } } }),
+      input: { ref: 'triage' },
+    })
+    assert.equal(result.ok, true, result.error)
+    assert.deepEqual(h.modelCatalogCalls, [['deepseek-official', 'deepseek-chat']])
+    assert.deepEqual(h.created[0].model.selections, [{ provider: 'deepseek-official', model: 'deepseek-chat' }])
   } finally {
     h.cleanup()
   }

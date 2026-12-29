@@ -1362,6 +1362,37 @@ details.settings .row .dim { color: var(--text3); font-family: var(--mono); font
 .wf-comment-action { display: flex; flex-direction: column; align-items: flex-start; gap: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface2); }
 .wf-panel .banner { font-size: var(--fs-sm); line-height: 1.55; }
 
+/* ---------- Workflow Result pane (outcome, stored explanations, explicit reply) ---------- */
+.wf-result-panel { width: 100%; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.wf-result-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.wf-outcome-badge { display: inline-flex; align-items: center; max-width: 100%; padding: 2px 8px; border-radius: 999px; font-size: var(--fs-xs); font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.wf-tone-info { color: var(--blue); background: var(--bg-blue); }
+.wf-tone-warn { color: var(--yellow); background: var(--bg-yellow); }
+.wf-tone-ok { color: var(--green); background: var(--bg-green); }
+.wf-tone-bad { color: var(--red); background: var(--bg-red); }
+.wf-tone-muted { color: var(--gray); background: var(--bg-gray); }
+.wf-outcome-meta { font-size: var(--fs-xs); color: var(--text3); min-width: 0; overflow-wrap: anywhere; }
+.wf-outcome-meta code { font-family: var(--mono); color: var(--text2); overflow-wrap: anywhere; }
+.wf-outcome-reason { margin: 0; color: var(--text); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wf-result-summary { margin: 0; color: var(--text); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.wf-result-steps, .wf-result-evidence { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.wf-result-step { display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 8px 9px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface2); }
+.wf-result-step-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.wf-result-step-head code, .wf-session-code { font-family: var(--mono); font-size: var(--fs-xs); color: var(--text3); overflow-wrap: anywhere; word-break: break-all; min-width: 0; }
+.wf-result-text { margin: 0; color: var(--text); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.wf-result-evidence-item { display: flex; min-width: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface2); }
+.wf-result-evidence-item code { flex: 1; min-width: 0; font-family: var(--mono); font-size: var(--fs-sm); color: var(--text); overflow-wrap: anywhere; word-break: break-all; }
+.wf-reply-actions { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.wf-reply-actions .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .wf-result-panel { overflow-x: hidden; }
+  .wf-reply-actions .btn { width: 100%; justify-content: center; }
+  /* Six drawer tabs must each hold their label at phone width. */
+  #drawer .tabs { padding: 0 4px; }
+  #drawer .tabs .tab { font-size: 11px; padding: 10px 0; }
+}
+
+
 /* ---------- Timeout suspension (O5: a Waiting that times out is suspended automatically, not a failure) ---------- */
 .suspend-panel { border: 1px solid var(--line2); border-radius: var(--r-md); padding: var(--sp-2) var(--sp-3); margin-bottom: var(--sp-3); background: color-mix(in srgb, var(--yellow) 4%, var(--surface2)); display: flex; flex-direction: column; gap: 6px; }
 .suspend-head { display: flex; justify-content: space-between; align-items: center; font-size: var(--fs-sm); font-weight: 600; color: var(--text2); }

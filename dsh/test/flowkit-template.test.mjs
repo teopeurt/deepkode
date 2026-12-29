@@ -73,6 +73,69 @@ test('validateWorkflowDefinition accepts the complete default and rejects malfor
   INVALID(() => validateWorkflowDefinition(templateWith((d) => { d.activities.engineering.plan.agents = 'coder'; })), /plan.agents/);
 });
 
+test('validateWorkflowDefinition accepts string and {provider, model} overrides and rejects other model shapes', () => {
+  const withModel = (model) => templateWith((d) => { d.activities.triage.model = model; });
+  assert.equal(validateWorkflowDefinition(withModel('reviewer-model')).id, 'deepkode-engineering');
+  assert.equal(validateWorkflowDefinition(withModel({ provider: 'deepseek-official', model: 'deepseek-v4-flash' })).id, 'deepkode-engineering');
+  assert.equal(validateWorkflowDefinition(withModel('x'.repeat(200))).id, 'deepkode-engineering');
+  INVALID(() => validateWorkflowDefinition(withModel('x'.repeat(201))), /exceeds 200 characters/);
+  INVALID(() => validateWorkflowDefinition(withModel(5)), /model must be a string or \{ provider, model \}/);
+  INVALID(() => validateWorkflowDefinition(withModel(null)), /model must be a string or \{ provider, model \}/);
+  INVALID(() => validateWorkflowDefinition(withModel([])), /model must be a string or \{ provider, model \}/);
+  INVALID(() => validateWorkflowDefinition(withModel({ provider: 'deepseek-official' })), /model\.model/);
+  INVALID(() => validateWorkflowDefinition(withModel({ provider: '', model: 'm' })), /model\.provider must be non-empty/);
+  INVALID(() => validateWorkflowDefinition(withModel({ provider: 'p', model: '' })), /model\.model must be non-empty/);
+  INVALID(() => validateWorkflowDefinition(withModel({ provider: 'p', model: 'm', extra: true })), /unknown field 'extra'/);
+  INVALID(() => validateWorkflowDefinition(templateWith((d) => { d.activities.engineering.branchTask.model = 7; })), /branchTask\.model/);
+});
+
+test('normalizeWorkflowTemplate drops legacy empty model strings and preserves real overrides', () => {
+  const normalized = normalizeWorkflowTemplate(templateWith((d) => {
+    d.activities.triage.model = '';
+    d.activities.assess_code.model = { provider: 'deepseek-official', model: 'deepseek-v4-flash' };
+    d.activities.engineering.plan.model = 'planner-model';
+  }));
+  assert.equal(Object.hasOwn(normalized.activities.triage, 'model'), false);
+  assert.equal(Object.hasOwn(normalized.activities.engineering.branchTask, 'model'), false);
+  assert.equal(Object.hasOwn(normalized.activities.engineering.synthesize, 'model'), false);
+  assert.equal(Object.hasOwn(normalized.activities.engineering.plan, 'model'), true);
+  assert.deepEqual(normalized.activities.assess_code.model, { provider: 'deepseek-official', model: 'deepseek-v4-flash' });
+  assert.equal(normalized.activities.engineering.plan.model, 'planner-model');
+  assert.equal(Object.hasOwn(normalizeWorkflowTemplate({}).activities.triage, 'model'), false);
+});
+
+test('route mapping must resolve at the stage where the rule is referenced', () => {
+  assert.equal(validateWorkflowDefinition(templateWith((d) => {
+    d.rules.routeTriage.mapping = { go: 'reject', stop: 'proceed' };
+  })).id, 'deepkode-engineering');
+
+  // 'revise' is an action on assess, not a legal action at triage.
+  INVALID(() => validateWorkflowDefinition(templateWith((d) => {
+    d.rules.routeTriage.mapping.proceed = 'revise';
+  })), /not legal at stage 'triage'/);
+
+  // 'reject' is an action on triage, not a legal action at assess.
+  INVALID(() => validateWorkflowDefinition(templateWith((d) => {
+    d.rules.routeAssess.mapping.block = 'reject';
+  })), /not legal at stage 'assess'/);
+});
+
+test('route mapping referenced on a final stage is rejected; unreferenced rules keep the name check', () => {
+  INVALID(() => validateWorkflowDefinition(templateWith((d) => {
+    d.stages.finish = { final: true, entry: [{ kind: 'rule', ref: 'routeTriage' }] };
+  })), /not legal at stage 'finish'/);
+
+  const unreferenced = templateWith((d) => {
+    d.stages.triage.entry = [{ kind: 'system', ref: 'triage' }];
+    d.rules.routeTriage.mapping.proceed = 'revise';
+  });
+  assert.equal(validateWorkflowDefinition(unreferenced).id, 'deepkode-engineering');
+  INVALID(() => validateWorkflowDefinition(templateWith((d) => {
+    d.stages.triage.entry = [{ kind: 'system', ref: 'triage' }];
+    d.rules.routeTriage.mapping.proceed = 'limbo';
+  })), /unknown action 'limbo'/);
+});
+
 test('renderWorkflowPrompt substitutes declared variables and drops empty optional lines', () => {
   const template = [
     'Task: {{task.id}} ({{task.agent}})',
@@ -89,7 +152,7 @@ test('renderWorkflowPrompt substitutes declared variables and drops empty option
 
 // ---------- pinned runtime resolution ----------
 
-function activityHarness({ template, reply, runId = 'run-1' } = {}) {
+function activityHarness({ template, reply, runId = 'run-1', modelSelection } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'flowkit-template-run-'));
   const storage = new Storage(join(dir, 'test.db'));
   const project = { id: 'p-1', name: 'P1', path: '/ws/p1' };
@@ -121,6 +184,7 @@ function activityHarness({ template, reply, runId = 'run-1' } = {}) {
     subject: {
       projectId: 'p-1', cardId: 'c-1', workspace: '/ws/p1',
       title: 'Fix login bug', description: 'Customers cannot sign in', handlerRegistryVersion: 'deepkode-v1',
+      ...(modelSelection ? { modelSelection } : {}),
     },
     ...extra,
   });
@@ -142,13 +206,17 @@ test('pinned template drives triage prompt, task type, model, and limits', async
       timeoutMs: 5000,
     };
   });
-  const h = activityHarness({ template, reply: { route: 'proceed', summary: 'ok' } });
+  const h = activityHarness({
+    template,
+    reply: { route: 'proceed', summary: 'ok' },
+    modelSelection: { provider: 'configured-provider', model: 'configured-model' },
+  });
   try {
     const result = await h.activities['kernel.system_step']({ context: h.context(), input: { ref: 'triage' } });
     assert.equal(result.ok, true);
     assert.equal(h.calls.length, 1);
     assert.equal(h.calls[0].prompt, 'CUSTOM TRIAGE Fix login bug\nCustomers cannot sign in\nDo not call tools. Respond with a single JSON object and nothing else.');
-    assert.equal(h.calls[0].modelSelection, 'reviewer-model');
+    assert.deepEqual(h.calls[0].modelSelection, { provider: 'configured-provider', model: 'reviewer-model' });
     assert.equal(h.calls[0].maxTurns, 2);
     assert.equal(h.calls[0].timeoutMs, 5000);
     assert.equal(h.calls[0].textOnly, true);

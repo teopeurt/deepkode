@@ -169,6 +169,37 @@ export function createFlowkitActivities({
 
   const projectFor = (pid) => getProject?.(pid) ?? boardSvc?.projection?.projects?.[pid] ?? null
 
+  const readProjectRoute = (projectId) => {
+    if (typeof tasksSvc?.readProjectModel !== 'function' || !projectId) return null
+    try {
+      const route = tasksSvc.readProjectModel(projectId)
+      return isPlainObject(route) ? route : null
+    } catch {
+      return null
+    }
+  }
+
+  const routeFrom = (value) => (
+    isPlainObject(value)
+      && typeof value.provider === 'string' && value.provider.trim().length > 0
+      && typeof value.model === 'string' && value.model.trim().length > 0
+      ? value
+      : null
+  )
+
+  const resolveModelSelection = (spec, subject) => {
+    const override = spec?.model
+    if (typeof override === 'string' && override.trim().length > 0) {
+      const base = routeFrom(subject?.modelSelection) ?? readProjectRoute(subject?.projectId)
+      return { ...(base ?? {}), model: override.trim() }
+    }
+    if (isPlainObject(override)) {
+      const route = routeFrom(override)
+      if (route) return { provider: route.provider.trim(), model: route.model.trim() }
+    }
+    return subject?.modelSelection
+  }
+
   // ---- bridge envelope + retry-idempotent state helpers --------------------
 
   const fail = (error) => ({
@@ -266,9 +297,7 @@ export function createFlowkitActivities({
     requireRunner()
     const subject = context?.subject ?? {}
     const project = projectFor(subject.projectId)
-    const selectedModel = typeof spec?.model === 'string' && spec.model.trim().length > 0
-      ? spec.model.trim()
-      : subject.modelSelection
+    const selectedModel = resolveModelSelection(spec, subject)
     const maxTurns = Number.isInteger(spec?.maxTurns) && spec.maxTurns > 0 ? spec.maxTurns : 1
     const timeoutMs = Number.isFinite(Number(spec?.timeoutMs)) && Number(spec.timeoutMs) > 0
       ? Number(spec.timeoutMs)

@@ -649,6 +649,9 @@ test('workflow HTTP routes: 202 start, GET detail, cancel, and typed 404', async
         tasks: [{ id: 't1', agent: 'coder', status: 'completed' }],
         workflow: undefined,
         detail: undefined,
+        revision: null,
+        outcome: { state: 'in_progress', reason: "In progress at stage 'triage'.", source: 'engine', verified: 'none' },
+        result: { summary: '', steps: [], evidence: [], truncated: false },
       },
     );
     assert.equal(detail.body.workflow.status, 'Running');
@@ -664,6 +667,8 @@ test('workflow HTTP routes: 202 start, GET detail, cancel, and typed 404', async
         malformed_activity_rows: 0,
         session_evidence_errors: 0,
       },
+      outcome: { state: 'in_progress', reason: "In progress at stage 'triage'.", source: 'engine', verified: 'none' },
+      result: { summary: '', steps: [], evidence: [], truncated: false },
     });
 
     const cancelled = await callRoute(routes, 'POST', `/api/workflows/${runId}/cancel`);
