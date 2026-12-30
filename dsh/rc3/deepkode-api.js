@@ -27,6 +27,7 @@ import {
   validateWorkflowDefinition,
 } from './flowkit-definition.js'
 import { normalizeWorkflowTemplate } from './flowkit-template.js'
+import { classifyGoal } from './goal-intent.js'
 
 // ---------- Execution-economics pricing (D3-7: server-ts/pricing.ts ported as-is + weekday fix) ----------
 // DeepSeek V4 peak/off-peak pricing: peak = Beijing time Mon–Fri 9:00–12:00 ∪ 14:00–18:00,
@@ -505,6 +506,70 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
         }
         return json(res, 404, { error: 'not found' })
       }
+      // POST /api/projects/:pid/goals —— natural-language goal intake (P2-4):
+      // one text-only intent classification before any durable run exists.
+      const goalsM = pathname.match(/^\/api\/projects\/([^/]+)\/goals$/)
+      if (goalsM && req.method === 'POST') {
+        const p = getProject(decodeURIComponent(goalsM[1]))
+        if (!p) return json(res, 404, { error: 'project not found' })
+        let body
+        try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid body' }) }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: 'invalid body' })
+        }
+        const allowed = new Set(['text', 'confirm_local'])
+        const extra = Object.keys(body).find((key) => !allowed.has(key))
+        if (extra !== undefined) return json(res, 400, { error: `unsupported goal field '${extra}'` })
+        if (typeof body.text !== 'string' || body.text.length > 4000) {
+          return json(res, 400, { error: 'text must be a non-empty string of at most 4000 characters' })
+        }
+        const text = body.text.trim()
+        if (text.length === 0) {
+          return json(res, 400, { error: 'text must be a non-empty string of at most 4000 characters' })
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'confirm_local') && typeof body.confirm_local !== 'boolean') {
+          return json(res, 400, { error: 'confirm_local must be a boolean' })
+        }
+        const confirmLocal = body.confirm_local === true
+        if (!flowkit?.available?.()) {
+          return json(res, 503, { error: 'FlowKit executor is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
+        }
+        let verdict
+        try {
+          verdict = await classifyGoal({ tasksSvc: tasks, projectId: p.id, text, cwd: p.path })
+        } catch (e) {
+          return json(res, 503, {
+            error: e?.message ?? 'goal intent classification failed',
+            code: 'GOAL_INTENT_FAILED',
+          })
+        }
+        if (verdict.intent === 'implement') return json(res, 200, { intent: 'implement' })
+        if (verdict.intent === 'question' || verdict.intent === 'unclear') {
+          return json(res, 200, { intent: verdict.intent, question: verdict.question })
+        }
+        try {
+          const result = await flowkit.startInvestigation({ project: p, goal: text, confirmLocal })
+          if (typeof result?.card_id !== 'string' || !result.card_id
+            || typeof result?.run_id !== 'string' || !result.run_id) {
+            throw Object.assign(new Error('FlowKit returned no investigation run'), { code: 'FLOWKIT_UNAVAILABLE' })
+          }
+          console.log(`[deepkode-api] goal investigation started project=${p.id} card=${result.card_id} run=${result.run_id}`)
+          return json(res, 202, { intent: 'investigate', card_id: result.card_id, run_id: result.run_id })
+        } catch (e) {
+          const known = new Set([
+            'FLOWKIT_UNAVAILABLE', 'FLOWKIT_ACTIVITIES_MISSING', 'FLOWKIT_NOT_FOUND',
+            'WORKFLOW_ALREADY_EXISTS', 'FLOWKIT_INVALID_REQUEST', 'FLOWKIT_LINKAGE_INVALID',
+            'LOCAL_CONFIRMATION_REQUIRED', 'LOCAL_WORKSPACE_BUSY', 'LOCAL_OPERATION_UNAVAILABLE',
+            'LOCAL_WORKSPACE_REJECTED', 'LOCAL_LINK_REJECTED', 'LOCAL_FILE_REJECTED',
+            'LOCAL_FILE_TOO_LARGE', 'LOCAL_UTF8_INVALID',
+          ])
+          if (known.has(e?.code)) return workflowFailure(res, e)
+          return json(res, 503, {
+            error: e?.message ?? 'FlowKit executor is unavailable',
+            code: 'FLOWKIT_UNAVAILABLE',
+          })
+        }
+      }
       // POST /api/projects/:pid/workflows —— start a FlowKit workflow card (202: work continues in the background)
       const workflowsM = pathname.match(/^\/api\/projects\/([^/]+)\/workflows$/)
       if (workflowsM && req.method === 'POST') {
@@ -569,7 +634,7 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
         }
         const allowed = new Set([
           'action', 'operationId', 'operation_id', 'expectedRevision', 'expected_revision',
-          'confirm_local', 'confirmLocal', 'waitId', 'wait_id',
+          'confirm_local', 'confirmLocal', 'waitId', 'wait_id', 'note',
         ])
         const extra = Object.keys(body).find((key) => !allowed.has(key))
         if (extra !== undefined) {
@@ -594,7 +659,12 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
           if (hasConfirm && typeof confirmLocal !== 'boolean') {
             throw Object.assign(new Error('update confirm_local must be a boolean'), { code: 'FLOWKIT_INVALID_REQUEST' })
           }
-          normalized = { action: body.action, operationId, expectedRevision, waitId, confirmLocal: confirmLocal === true }
+          const note = Object.prototype.hasOwnProperty.call(body, 'note') ? body.note : undefined
+          normalized = {
+            action: body.action, operationId, expectedRevision, waitId,
+            confirmLocal: confirmLocal === true,
+            ...(note !== undefined ? { note } : {}),
+          }
         } catch (e) {
           return workflowFailure(res, e)
         }

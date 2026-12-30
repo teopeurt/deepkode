@@ -10,10 +10,22 @@ import {
   workflowDetailMatches,
   hasValidSessionTarget,
   outcomeLabel,
+  outcomeReasonRepeatsSummary,
   outcomeTone,
   workflowDefaultsToResult,
   workflowReplyActions,
+  workflowReplyPrompt,
 } from '../views/workflowDetail.mjs';
+
+test('outcomeReasonRepeatsSummary hides a reason that only restates the final summary', () => {
+  const summary = 'workspace.js resolves the working directory via path.resolve(projectPath) with no explicit base directory (line 10), so relative paths follow process.cwd().';
+  assert.equal(outcomeReasonRepeatsSummary(`${summary.slice(0, 100)}…`, summary), true);
+  assert.equal(outcomeReasonRepeatsSummary(summary, summary), true);
+  assert.equal(outcomeReasonRepeatsSummary('Waiting for owner input.', summary), false);
+  assert.equal(outcomeReasonRepeatsSummary('Too short', summary), false);
+  assert.equal(outcomeReasonRepeatsSummary(summary, ''), false);
+  assert.equal(outcomeReasonRepeatsSummary(null, summary), false);
+});
 
 test('normalizes and orders transitions, activities, artifacts and truncated', () => {
   const detail = normalizeWorkflowDetail({
@@ -307,4 +319,14 @@ test('reply actions are exposed only for a needs_input wait with a waitId', () =
   assert.deepEqual(workflowReplyActions({ ...ready, waitId: null }), []);
   assert.deepEqual(workflowReplyActions({ ...ready, waitActions: [] }), []);
   assert.deepEqual(workflowReplyActions(null), []);
+});
+
+test('reply prompt is the stored needs_input question (outcome reason) and is empty otherwise', () => {
+  assert.equal(workflowReplyPrompt({
+    outcome: { state: 'needs_input', reason: '  Which invoice total is authoritative?  ', source: 'investigate' },
+  }), 'Which invoice total is authoritative?');
+  assert.equal(workflowReplyPrompt({ outcome: { state: 'needs_input', reason: '' } }), '');
+  assert.equal(workflowReplyPrompt({ outcome: { state: 'succeeded', reason: 'Done' } }), '');
+  assert.equal(workflowReplyPrompt({ outcome: { state: 'unsuccessful', reason: 'Budget exhausted' } }), '');
+  assert.equal(workflowReplyPrompt(null), '');
 });

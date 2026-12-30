@@ -196,6 +196,7 @@ svg.ic.sm { width: 13px; height: 13px; }
   position: relative; display: inline-flex; align-items: center;
   background: var(--surface); border: 1px solid var(--line); border-radius: 999px;
   padding: 3px; gap: 1px;
+  max-width: 100%; min-width: 0; overflow-x: auto; scrollbar-width: thin;
 }
 .viewswitch-pill {
   position: absolute; top: 3px; bottom: 3px; border-radius: 999px; z-index: 0;

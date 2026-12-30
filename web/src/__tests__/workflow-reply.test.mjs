@@ -53,6 +53,51 @@ test('buildWorkflowReplyRequest accepts revision alias and always confirms local
   });
 });
 
+test('buildWorkflowReplyRequest includes a non-empty note and omits empty, whitespace-only or absent notes', () => {
+  const base = {
+    action: 'clarify',
+    operationId: 'op-note',
+    expectedRevision: '7',
+    waitId: 'wait-note',
+  };
+  assert.deepEqual(buildWorkflowReplyRequest({ ...base, note: '  Owner says totals come from docs/notes.md  ' }), {
+    action: 'clarify',
+    operationId: 'op-note',
+    expectedRevision: '7',
+    waitId: 'wait-note',
+    note: 'Owner says totals come from docs/notes.md',
+    confirm_local: true,
+  });
+  assert.deepEqual(buildWorkflowReplyRequest({ ...base, note: 'line one\nline two' }), {
+    action: 'clarify',
+    operationId: 'op-note',
+    expectedRevision: '7',
+    waitId: 'wait-note',
+    note: 'line one\nline two',
+    confirm_local: true,
+  });
+  for (const note of [undefined, '', '   ', '\n\t ']) {
+    const body = buildWorkflowReplyRequest({ ...base, note });
+    assert.deepEqual(body, {
+      action: 'clarify',
+      operationId: 'op-note',
+      expectedRevision: '7',
+      waitId: 'wait-note',
+      confirm_local: true,
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(body, 'note'), false);
+  }
+});
+
+test('buildWorkflowReplyRequest rejects notes over 4000 characters or non-string values', () => {
+  const base = { action: 'clarify', operationId: 'op-1', expectedRevision: '1', waitId: 'wait-1' };
+  assert.throws(() => buildWorkflowReplyRequest({ ...base, note: 'x'.repeat(4001) }), /note/);
+  assert.throws(() => buildWorkflowReplyRequest({ ...base, note: 42 }), /note/);
+  assert.throws(() => buildWorkflowReplyRequest({ ...base, note: { text: 'no' } }), /note/);
+  const ok = buildWorkflowReplyRequest({ ...base, note: 'x'.repeat(4000) });
+  assert.equal(ok.note.length, 4000);
+});
+
 test('buildWorkflowReplyRequest rejects incomplete or non-decimal inputs', () => {
   const base = { action: 'approve', operationId: 'op-1', expectedRevision: '1', waitId: 'wait-1' };
   assert.throws(() => buildWorkflowReplyRequest({ ...base, action: '   ' }), /action/);
@@ -88,6 +133,28 @@ test('updateWorkflowRequest POSTs /api/workflows/:runId/update with the reply bo
   assert.equal(calls[0].init.headers['Content-Type'], 'application/json');
   assert.deepEqual(JSON.parse(calls[0].init.body), body);
   assert.deepEqual(out, response);
+});
+
+test('updateWorkflowRequest posts a reply body carrying the optional note', async () => {
+  const { updateWorkflowRequest } = await import('../api/workflow-client.mjs');
+  const body = buildWorkflowReplyRequest({
+    action: 'clarify',
+    operationId: 'op-note',
+    expectedRevision: '7',
+    waitId: 'wait-note',
+    note: 'Totals come from docs/notes.md',
+  });
+  const { fetchImpl, calls } = stubFetch(200, { ok: true });
+  await updateWorkflowRequest('run-1', body, { fetchImpl });
+  assert.equal(calls[0].url, '/api/workflows/run-1/update');
+  assert.deepEqual(JSON.parse(calls[0].init.body), {
+    action: 'clarify',
+    operationId: 'op-note',
+    expectedRevision: '7',
+    waitId: 'wait-note',
+    note: 'Totals come from docs/notes.md',
+    confirm_local: true,
+  });
 });
 
 test('updateWorkflowRequest encodes the run id and honors an injectable base', async () => {

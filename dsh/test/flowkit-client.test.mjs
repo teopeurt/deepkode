@@ -55,6 +55,7 @@ test('UpdateRequest/UpdateResponse pin the fixed private transport field contrac
       { n: 6, name: 'projectId', type: 'string' },
       { n: 7, name: 'cardId', type: 'string' },
       { n: 8, name: 'authorization', type: 'string' },
+      { n: 9, name: 'note', type: 'string' },
     ],
   );
   assert.deepEqual(UpdateResponse, [{ n: 1, name: 'runJson', type: 'string' }]);
@@ -96,6 +97,38 @@ test('client updateKernel sends every Update field and parses the returned run',
     authorization: 'private-token',
   });
   assert.equal(JSON.stringify(result).includes('private-token'), false);
+
+  flowkit.close();
+});
+
+test('client updateKernel sends note when present and omits it when absent or empty', async () => {
+  const { client, calls } = fakeTransport({
+    [method('Update')]: {
+      requestSpec: UpdateRequest,
+      responseSpec: UpdateResponse,
+      responses: [{ runJson: '{"status":"Running","revision":4,"stage":"awaiting_owner"}' }],
+    },
+  });
+  const flowkit = createFlowKitClient({ socketPath: '/unused.sock', connectImpl: () => client });
+  const base = {
+    namespace: 'deepkode',
+    runId: 'wf-1',
+    operationId: 'op-1',
+    expectedRevision: '3',
+    action: 'clarify',
+    projectId: 'p-1',
+    cardId: 'c-1',
+    authorization: 'private-token',
+  };
+
+  await flowkit.updateKernel({ ...base, note: 'Owner context: totals come from docs/notes.md' });
+  await flowkit.updateKernel({ ...base, note: undefined });
+  await flowkit.updateKernel({ ...base, note: '' });
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].requestMsg.note, 'Owner context: totals come from docs/notes.md');
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[1].requestMsg, 'note'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(calls[2].requestMsg, 'note'), false);
 
   flowkit.close();
 });

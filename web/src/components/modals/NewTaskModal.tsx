@@ -24,9 +24,23 @@ const ENGINES: { value: 'dsh' | 'flowkit'; label: string }[] = [
   { value: 'flowkit', label: 'FlowKit workflow' },
 ];
 
-export function NewTaskModal() {
-  const open = useUi((s) => s.newTaskOpen);
-  const setOpen = useUi((s) => s.setNewTaskOpen);
+interface NewTaskModalProps {
+  /** Optional controlled open state (Board goal intake opens its own prefilled instance). */
+  open?: boolean;
+  onClose?: () => void;
+  initialTitle?: string;
+  initialDescription?: string;
+}
+
+export function NewTaskModal({
+  open: openProp,
+  onClose,
+  initialTitle,
+  initialDescription,
+}: NewTaskModalProps = {}) {
+  const storeOpen = useUi((s) => s.newTaskOpen);
+  const setStoreOpen = useUi((s) => s.setNewTaskOpen);
+  const open = openProp ?? storeOpen;
   const pid = useUi((s) => s.pid);
   const toast = useUi((s) => s.toast);
   const createCard = useProjection((s) => s.createCard);
@@ -75,7 +89,14 @@ export function NewTaskModal() {
     setConfirmLocal(false);
     setEngine('dsh'); // every open starts on the default engine (existing behavior unchanged)
     setSubmitError('');
-  }, [open]);
+    if (initialTitle !== undefined) setTitle(initialTitle);
+    if (initialDescription !== undefined) setDescription(initialDescription);
+  }, [open, initialTitle, initialDescription]);
+
+  const closeModal = () => {
+    if (onClose) onClose();
+    else setStoreOpen(false);
+  };
 
   useEffect(() => {
     if (!open || !pid) return;
@@ -88,7 +109,7 @@ export function NewTaskModal() {
 
   /** Shared post-success reset: close the modal and clear the draft. */
   const resetDraft = () => {
-    setOpen(false);
+    closeModal();
     setTitle('');
     setKind('task');
     setDescription('');
@@ -153,7 +174,7 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : baseDescription;
     setBusy(false);
     if (cardId) {
       toast(localMode ? 'Card created; running directly in the original local directory (no sandbox)' : (calibrate ? 'Card created; running requirement calibration first (AI proposes acceptance criteria → you confirm → then it runs)' : 'Card created; the engine runs its first execution automatically'));
-      setOpen(false);
+      closeModal();
       setTitle('');
       setKind('task');
       setDescription('');
@@ -172,7 +193,7 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : baseDescription;
   };
 
   return (
-    <Modal open={open} onClose={() => setOpen(false)}>
+    <Modal open={open} onClose={closeModal}>
       <h3>New card (asset)</h3>
       <div className="field">
         <label>Goal</label>
@@ -359,7 +380,7 @@ Notes: ${note.trim()}` : `Notes: ${note.trim()}`) : baseDescription;
         </div>
       ) : null}
       <div className="modal-actions">
-        <Button variant="quiet" onClick={() => setOpen(false)}>Cancel</Button>
+        <Button variant="quiet" onClick={closeModal}>Cancel</Button>
         <Button variant="primary" disabled={!title.trim() || busy || (localMode && !confirmLocal) || (engine === 'flowkit' && wfMissing.length > 0)} onClick={submit}>{engine === 'flowkit' ? 'Start workflow' : (localMode ? 'Confirm and run locally' : 'Create and run')}</Button>
       </div>
     </Modal>

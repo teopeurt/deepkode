@@ -81,17 +81,21 @@ export function createFlowKitClient({ socketPath, timeoutMs = 60_000, connectImp
     // canonical decimal string; the authorization token is only sent on the
     // wire and never logged or returned.
     async updateKernel({
-      namespace, runId, operationId, expectedRevision, action, projectId, cardId, authorization,
+      namespace, runId, operationId, expectedRevision, action, projectId, cardId, authorization, note,
     }) {
       const revision = typeof expectedRevision === 'number' && Number.isSafeInteger(expectedRevision) && expectedRevision >= 0
         ? String(expectedRevision)
         : expectedRevision;
-      const { message } = await unaryCall(
+      const message = {
+        namespace, runId, operationId, expectedRevision: revision, action, projectId, cardId, authorization,
+      };
+      if (typeof note === 'string' && note.length > 0) message.note = note;
+      const { message: response } = await unaryCall(
         'Update', UpdateRequest,
-        { namespace, runId, operationId, expectedRevision: revision, action, projectId, cardId, authorization },
+        message,
         UpdateResponse,
       );
-      return { run: parseJson(message.runJson) };
+      return { run: parseJson(response.runJson) };
     },
 
     // Server-streamed events; resolves { messages, trailers, status } at stream

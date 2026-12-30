@@ -456,6 +456,97 @@ test('goalOutcome table: persisted historical shapes map to goal outcomes', () =
   }
 });
 
+test('goalOutcome maps investigation runs: question, final answer, budget failure and last observation', () => {
+  const investigationRow = (step, investigate) => row(
+    `wf-inv:kernel.system_step:investigate_step:${step}`,
+    { step, output: { investigate }, session_id: `task-${step}` },
+  );
+  const question = 'Which invoice total should be authoritative?';
+  const answerText = 'The total is 120 in docs/notes.md';
+  const budgetText = 'Investigation step budget of 2 steps reached; stopping with an explicit budget finish and no further tool calls.';
+  const observationText = 'search_workspace_text({"query":"total"}): Tool error [LOCAL_FILE_REJECTED]: missing';
+
+  const waiting = goalOutcome({
+    status: 'Waiting',
+    stage: 'awaiting_owner',
+    run: {
+      status: 'Waiting',
+      stage: 'awaiting_owner',
+      projections: { kernelState: { phase: 'human', state: { pendingRole: 'owner' } } },
+    },
+    activityRows: [
+      investigationRow(1, { decision: 'tool', observation: observationText }),
+      investigationRow(2, { decision: 'ask', question }),
+    ],
+  });
+  assert.deepEqual(waiting, {
+    state: 'needs_input',
+    reason: question,
+    source: 'investigate',
+    verified: 'none',
+  });
+
+  const done = goalOutcome({
+    status: 'Completed',
+    stage: 'done',
+    run: {
+      status: 'Completed',
+      stage: 'done',
+      projections: { kernelState: { events: transitionEvents([[1, 'investigate', 'done', 'finish']]) } },
+    },
+    activityRows: [
+      investigationRow(1, { decision: 'tool', observation: observationText }),
+      investigationRow(2, {
+        decision: 'finish',
+        answer: { text: answerText, evidence: [{ path: 'docs/notes.md', line: 1, quote: 'invoice total is stored here: 120' }] },
+      }),
+    ],
+  });
+  assert.deepEqual(done, {
+    state: 'succeeded',
+    reason: answerText,
+    source: 'investigate',
+    verified: 'none',
+  });
+
+  const budget = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    run: {
+      status: 'Completed',
+      stage: 'failed',
+      projections: { kernelState: { events: transitionEvents([[1, 'investigate', 'failed', 'fail']]) } },
+    },
+    activityRows: [
+      investigationRow(1, { decision: 'tool', observation: observationText }),
+      investigationRow(2, { decision: 'finish', answer: { text: budgetText, evidence: [] }, budgetExhausted: true }),
+    ],
+  });
+  assert.deepEqual(budget, {
+    state: 'unsuccessful',
+    reason: budgetText,
+    source: 'investigate',
+    verified: 'none',
+  });
+
+  const otherwise = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    run: {
+      status: 'Completed',
+      stage: 'failed',
+      projections: { kernelState: { events: transitionEvents([[1, 'investigate', 'failed', 'fail']]) } },
+    },
+    activityRows: [investigationRow(1, { decision: 'tool', observation: observationText })],
+  });
+  assert.deepEqual(otherwise, {
+    state: 'unsuccessful',
+    reason: observationText,
+    source: 'investigate',
+    verified: 'none',
+  });
+});
+
 test('goalOutcome bounds long agent text and keeps a non-empty reason', () => {
   const outcome = goalOutcome(bounded);
   assert.equal(outcome.state, 'succeeded');

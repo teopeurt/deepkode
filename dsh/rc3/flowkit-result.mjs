@@ -9,9 +9,11 @@ import { isPlainObject, safeLabel, safeSessionId } from './flowkit-evidence.js'
 export const MAX_RESULT_STEPS = 32
 export const MAX_RESULT_TEXT = 4000
 export const MAX_RESULT_EVIDENCE = 64
+const MAX_EVIDENCE_PATH_CHARS = 300
+const MAX_EVIDENCE_QUOTE_CHARS = 300
 
-const STAGE_ORDER = { triage: 0, assess: 1, execute: 2 }
-const PHASE_ORDER = { plan: 0, branch_task: 1, synthesize: 2 }
+const STAGE_ORDER = { investigate: 0, triage: 1, assess: 2, execute: 3 }
+const PHASE_ORDER = { investigate: 0, plan: 1, branch_task: 2, synthesize: 3 }
 
 const stripControl = (value) => {
   if (typeof value !== 'string') return ''
@@ -62,6 +64,33 @@ const findingsRaw = (findings) => {
     .join('; ')
 }
 
+const isInvestigateRef = (ref) => (
+  ref === 'investigate_step' || ref.startsWith('investigate_step:') || ref.startsWith('investigate_step#')
+)
+
+const investigateOutput = (output) => {
+  if (!isPlainObject(output)) return null
+  if (isPlainObject(output.investigate)) return output.investigate
+  if (output.decision !== undefined || output.observation !== undefined
+    || output.question !== undefined || output.answer !== undefined) return output
+  return null
+}
+
+const formatInvestigateObservation = (observation) => {
+  const at = observation.indexOf(' -> ')
+  if (at <= 0) return observation
+  return `${observation.slice(0, at)}: ${observation.slice(at + 4)}`
+}
+
+const formatInvestigateEvidence = (item) => {
+  if (!isPlainObject(item)) return ''
+  const path = cleanText(item.path, MAX_EVIDENCE_PATH_CHARS)
+  if (!path) return ''
+  const line = Number.isInteger(item.line) && item.line > 0 ? `:${item.line}` : ''
+  const quote = typeof item.quote === 'string' ? cleanText(item.quote, MAX_EVIDENCE_QUOTE_CHARS) : ''
+  return quote ? `${path}${line} — ${quote}` : `${path}${line}`
+}
+
 const planRaw = (tasks) => {
   if (!Array.isArray(tasks)) return ''
   const lines = []
@@ -85,6 +114,40 @@ const stepFromRow = (row) => {
   const output = isPlainObject(state.output) ? state.output : null
   if (!output) return null
   const sessionId = safeSessionId(state.session_id)
+
+  if (handler === 'kernel.system_step' && isInvestigateRef(ref)) {
+    const inv = investigateOutput(output)
+    if (!inv) return null
+    const refMatch = /^investigate_step(?::|#)(\d+)$/.exec(ref)
+    const stateStep = Number(state.step)
+    const stepOrder = Number.isInteger(stateStep) && stateStep > 0
+      ? stateStep
+      : (refMatch ? Number(refMatch[1]) : null)
+    let raw = ''
+    let isInvestigateAnswer = false
+    if (typeof inv.observation === 'string' && inv.observation.trim().length > 0) {
+      raw = formatInvestigateObservation(inv.observation)
+    } else if (typeof inv.question === 'string' && inv.question.trim().length > 0) {
+      raw = `Asked: ${inv.question}`
+    } else if (isPlainObject(inv.answer) && typeof inv.answer.text === 'string' && inv.answer.text.trim().length > 0) {
+      raw = inv.answer.text
+      isInvestigateAnswer = true
+    }
+    if (!raw) return null
+    const { text, truncated } = boundText(raw)
+    if (!text) return null
+    return {
+      stage: 'investigate',
+      phase: 'investigate',
+      activity: 'investigate_step',
+      sessionId,
+      text,
+      truncated,
+      key: row.key,
+      isInvestigateAnswer,
+      stepOrder: Number.isInteger(stepOrder) ? stepOrder : null,
+    }
+  }
 
   if (handler === 'kernel.system_step' && ref === 'triage') {
     const { text, truncated } = boundText(output.triage?.summary)
@@ -150,10 +213,16 @@ const stepFromRow = (row) => {
   return null
 }
 
-const evidenceFromRow = (row) => {
-  const { handler, state } = row
+const evidenceFromRow = (row, finalInvestigateKey = null) => {
+  const { handler, ref, state } = row
   const output = isPlainObject(state.output) ? state.output : null
   if (!output) return []
+  if (handler === 'kernel.system_step' && isInvestigateRef(ref)) {
+    if (row.key !== finalInvestigateKey) return []
+    const inv = investigateOutput(output)
+    const raw = isPlainObject(inv?.answer) && Array.isArray(inv.answer.evidence) ? inv.answer.evidence : []
+    return raw.map(formatInvestigateEvidence).filter(Boolean)
+  }
   const raw = handler === 'kernel.branch_task'
     ? output.evidence
     : handler === 'kernel.synthesize'
@@ -190,6 +259,9 @@ export function workflowResult({ run, activityRows } = {}) {
       const aPhase = PHASE_ORDER[left?.phase ?? ''] ?? 99
       const bPhase = PHASE_ORDER[right?.phase ?? ''] ?? 99
       if (aPhase !== bPhase) return aPhase - bPhase
+      const aOrder = Number.isInteger(left?.stepOrder) ? left.stepOrder : null
+      const bOrder = Number.isInteger(right?.stepOrder) ? right.stepOrder : null
+      if (aOrder !== null && bOrder !== null && aOrder !== bOrder) return aOrder - bOrder
       return a.key === b.key ? 0 : (a.key < b.key ? -1 : 1)
     })
 
@@ -197,10 +269,20 @@ export function workflowResult({ run, activityRows } = {}) {
   const steps = []
   let summary = ''
   let synthesisFound = false
+  let investigateAnswerFound = false
+  let investigateRowFound = false
+  let finalInvestigateKey = null
 
   for (const row of ordered) {
     const step = stepFromRow(row)
     if (!step) continue
+    if (step.stage === 'investigate') investigateRowFound = true
+    if (step.isInvestigateAnswer) {
+      summary = step.text
+      investigateAnswerFound = true
+      finalInvestigateKey = row.key
+      if (step.truncated) truncated = true
+    }
     if (step.isSynthesis && !synthesisFound) {
       summary = step.text
       synthesisFound = true
@@ -218,11 +300,12 @@ export function workflowResult({ run, activityRows } = {}) {
       text: step.text,
     })
   }
+  if (investigateRowFound && !investigateAnswerFound) summary = null
 
   const evidence = []
   const seenEvidence = new Set()
   for (const row of ordered) {
-    for (const item of evidenceFromRow(row)) {
+    for (const item of evidenceFromRow(row, finalInvestigateKey)) {
       if (item.length > MAX_RESULT_TEXT) truncated = true
       const text = cleanText(item)
       if (!text || seenEvidence.has(text)) continue

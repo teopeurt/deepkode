@@ -1,0 +1,32 @@
+{
+  "id": "deepkode-investigate",
+  "version": 1,
+  "roles": ["system"],
+  "initialStage": "investigate",
+  "initialStatus": "pending",
+  "stages": {
+    "investigate": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "investigate_step"},
+        {"kind": "rule", "ref": "routeInvestigate"}
+      ],
+      "actions": {
+        "continue": {"to": "investigate", "kind": "system"},
+        "ask": {"to": "awaiting_owner", "kind": "system"},
+        "finish": {"to": "done", "kind": "system"},
+        "fail": {"to": "failed", "kind": "system"}
+      }
+    },
+    "awaiting_owner": {
+      "steady": true,
+      "pendingRole": "owner",
+      "actions": {
+        "clarify": {"to": "investigate", "kind": "human"},
+        "stop": {"to": "failed", "kind": "human"}
+      }
+    },
+    "done": {"final": true},
+    "failed": {"final": true}
+  }
+}

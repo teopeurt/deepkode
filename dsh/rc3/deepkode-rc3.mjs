@@ -75,9 +75,10 @@ try{
  for(const file of shared) copyFileSync(resolve(base,'..',file),join(runtime,file))
  for(const file of ['local-workspace-policy.js','local-file-tools.js','local-run-state.js']) copyFileSync(join(base,file),join(runtime,file))
  // FlowKit runtime modules (plan Task 5): the flowkit plugin row and its static/dynamic imports.
- for(const file of ['flowkit-definition.js','flowkit-template.js','flowkit-activities.js','flowkit-activity-bridge.js','flowkit-evidence.js','flowkit-outcome.mjs','flowkit-result.mjs','flowkit-client.mjs','flowkit-messages.mjs','flowkit-wire.mjs']) copyFileSync(join(base,file),join(runtime,file))
+ for(const file of ['flowkit-definition.js','flowkit-template.js','flowkit-activities.js','flowkit-investigate-template.js','flowkit-investigate.js','flowkit-activity-bridge.js','flowkit-evidence.js','flowkit-outcome.mjs','flowkit-result.mjs','flowkit-client.mjs','flowkit-messages.mjs','flowkit-wire.mjs','goal-intent.js']) copyFileSync(join(base,file),join(runtime,file))
  mkdirSync(join(runtime,'workflows'),{recursive:true})
  copyFileSync(join(base,'workflows','deepkode-engineering.flow.json'),join(runtime,'workflows','deepkode-engineering.flow.json'))
+ copyFileSync(join(base,'workflows','deepkode-investigate.flow.json'),join(runtime,'workflows','deepkode-investigate.flow.json'))
  for(const row of rows.filter(row=>row.name.startsWith('./'))) {
    const file=row.name.slice(2)
    if(!shared.includes(file)) copyFileSync(join(base,file),join(runtime,file))

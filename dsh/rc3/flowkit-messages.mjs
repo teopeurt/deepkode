@@ -99,6 +99,7 @@ export const UpdateRequest = [
   { n: 6, name: "projectId", type: "string" },
   { n: 7, name: "cardId", type: "string" },
   { n: 8, name: "authorization", type: "string" },
+  { n: 9, name: "note", type: "string" },
 ];
 
 export const UpdateResponse = [{ n: 1, name: "runJson", type: "string" }];

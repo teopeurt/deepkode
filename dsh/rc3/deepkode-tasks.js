@@ -291,6 +291,7 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
       cwd, prompt, projectId, cardId, confirmLocal = false,
       purpose = 'workflow-step', modelSelection, maxTurns = 1,
       timeoutMs = DEFAULT_WORKFLOW_AGENT_TIMEOUT_MS, onSession, textOnly = false,
+      toolsProfile = 'workspace',
     } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length === 0) {
         throw localError('runWorkflowAgent requires a nonempty prompt', 'WORKFLOW_AGENT_INVALID')
@@ -382,9 +383,9 @@ export function apply(ctx, { defaultRoute = { provider: 'deepseek-official', mod
                 text: 'This is a text-only workflow step. Do not call tools. Respond with only the requested JSON object and nothing else.',
               })
             } else if (localWorkspace) {
-              mountLocalFileTools(agentCtx, ensureLocalAdapter(sid, localWorkspace), { sid, workspace: localWorkspace, runs: localRuns, agent: createdAgent })
+              mountLocalFileTools(agentCtx, ensureLocalAdapter(sid, localWorkspace), { sid, workspace: localWorkspace, runs: localRuns, agent: createdAgent, profile: toolsProfile })
             } else if (stdWorkspace && stdAdapter) {
-              mountLocalFileTools(agentCtx, stdAdapter, { sid, workspace: stdWorkspace, runs: stdRuns, agent: createdAgent })
+              mountLocalFileTools(agentCtx, stdAdapter, { sid, workspace: stdWorkspace, runs: stdRuns, agent: createdAgent, profile: toolsProfile })
             }
           },
         })

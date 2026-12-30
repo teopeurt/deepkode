@@ -10,7 +10,7 @@ import { updateWorkflow, WorkflowUpdateError, type WorkflowRunDetail, type Workf
 import { Button } from '../components/Button';
 import { Markdown } from '../components/Markdown';
 // @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
-import { normalizeWorkflowDetail, outcomeLabel, outcomeTone, workflowBriefModel, workflowArtifactState, workflowMappedSessions, workflowReplyActions } from './workflowDetail.mjs';
+import { normalizeWorkflowDetail, outcomeLabel, outcomeReasonRepeatsSummary, outcomeTone, workflowBriefModel, workflowArtifactState, workflowMappedSessions, workflowReplyActions, workflowReplyPrompt } from './workflowDetail.mjs';
 
 type NormalizedWorkflowDetail = NonNullable<WorkflowRunDetail['detail']>;
 type ArtifactState = 'loading' | 'error' | 'unavailable' | 'recorded' | 'reported' | 'none';
@@ -434,6 +434,7 @@ function ResultPane({
 }) {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [replyError, setReplyError] = useState<{ code: string; message: string } | null>(null);
+  const [note, setNote] = useState('');
 
   if (loading && !detail) {
     return <div className="ph-empty" role="status">Loading workflow result…</div>;
@@ -458,19 +459,29 @@ function ResultPane({
   const steps = Array.isArray(result?.steps) ? result.steps : [];
   const evidence = Array.isArray(result?.evidence) ? result.evidence : [];
   const summary = typeof result?.summary === 'string' ? result.summary : '';
+  const reasonRepeatsSummary = outcomeReasonRepeatsSummary(outcome?.reason, summary) as boolean;
   const hasExplanation = Boolean(summary || steps.length > 0 || evidence.length > 0);
   const actions = workflowReplyActions(detail) as string[];
+  const replyPrompt = workflowReplyPrompt(detail) as string;
   const waitId = typeof detail.waitId === 'string' ? detail.waitId : '';
   const revision = typeof detail.revision === 'string' ? detail.revision : '';
-  const canReply = Boolean(outcome?.state === 'needs_input' && waitId && actions.length > 0);
+  const needsInput = outcome?.state === 'needs_input';
+  const canReply = Boolean(needsInput && waitId && actions.length > 0);
   const artifactState = workflowArtifactState({ detail, loading, error }) as ArtifactState;
 
   const handleReply = async (action: string) => {
     if (!runId || busyAction) return;
     setBusyAction(action);
     setReplyError(null);
+    const trimmedNote = note.trim();
     try {
-      await updateWorkflow(runId, { action, expectedRevision: revision, waitId });
+      await updateWorkflow(runId, {
+        action,
+        expectedRevision: revision,
+        waitId,
+        ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
+      });
+      setNote('');
       onReload();
     } catch (err) {
       if (err instanceof WorkflowUpdateError && err.code === 'FLOWKIT_UPDATE_STALE') {
@@ -509,7 +520,7 @@ function ResultPane({
             ) : null}
           </div>
           {outcome.reason ? (
-            <p className="wf-outcome-reason">{outcome.reason}</p>
+            reasonRepeatsSummary ? null : <p className="wf-outcome-reason">{outcome.reason}</p>
           ) : (
             <p className="wf-outcome-reason">No reason was recorded for this outcome.</p>
           )}
@@ -526,28 +537,55 @@ function ResultPane({
         </div>
       ) : null}
 
-      {canReply ? (
+      {needsInput ? (
         <section className="wf-section wf-reply" aria-label="Workflow reply">
           <div className="wf-section-head">
             <span>Your reply</span>
           </div>
+          {replyPrompt ? (
+            <div className="wf-reply-question" data-reply-question>
+              <span className="wf-kicker">Question from the investigation</span>
+              <p className="wf-outcome-reason">{replyPrompt}</p>
+            </div>
+          ) : null}
+          <label className="wf-copy" htmlFor="wf-reply-note">
+            Your reply (optional - sent as context to the investigation)
+          </label>
+          <textarea
+            id="wf-reply-note"
+            className="wf-reply-note"
+            aria-label="Your reply (optional - sent as context to the investigation)"
+            data-reply-note
+            rows={4}
+            maxLength={4000}
+            value={note}
+            placeholder="Add optional context for the investigation (max 4000 characters)"
+            onChange={(event) => setNote(event.target.value)}
+            disabled={!online || busyAction !== null || !canReply}
+          />
+          <div className="wf-reply-note-meta">{note.length}/4000</div>
           <p className="wf-copy">
-            Replying lets the workflow continue in this project workspace.
+            Replying lets the workflow continue in this project workspace. The note is optional context for the investigation, not an instruction or approval.
           </p>
-          <div className="wf-reply-actions">
-            {actions.map((action, index) => (
-              <Button
-                key={`${action}-${index}`}
-                mini
-                variant="primary"
-                data-action={action}
-                onClick={() => void handleReply(action)}
-                disabled={!online || busyAction !== null}
-              >
-                {busyAction === action ? `Sending ${action}…` : action}
-              </Button>
-            ))}
-          </div>
+          {actions.length > 0 ? (
+            <div className="wf-reply-actions">
+              {actions.map((action, index) => (
+                <Button
+                  key={`${action}-${index}`}
+                  mini
+                  variant="primary"
+                  data-action={action}
+                  onClick={() => void handleReply(action)}
+                  disabled={!online || busyAction !== null || !canReply}
+                >
+                  {busyAction === action ? `Sending ${action}…` : action}
+                </Button>
+              ))}
+            </div>
+          ) : (
+            <div className="note">No declared human reply actions are available for this wait.</div>
+          )}
+          {!canReply && actions.length > 0 ? <div className="note">This workflow run cannot accept a reply right now.</div> : null}
           {!online ? <div className="note">Control actions are disabled while disconnected.</div> : null}
         </section>
       ) : null}
@@ -562,7 +600,7 @@ function ResultPane({
           <section className="wf-section" aria-label="Final summary">
             <div className="wf-section-head"><span>Final summary</span></div>
             {summary ? (
-              <p className="wf-result-summary">{summary}</p>
+              <div className="wf-result-summary"><Markdown text={summary} /></div>
             ) : (
               <div className="ph-empty">No final summary was stored for this run.</div>
             )}

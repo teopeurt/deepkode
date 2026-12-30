@@ -4,6 +4,13 @@ import * as fs from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 
 const MAX_BYTES = 1024 * 1024
+const MAX_LIST_ENTRIES = 200
+const MAX_SEARCH_MATCHES = 50
+const MAX_SEARCH_FILES = 200
+const MAX_SEARCH_FILE_BYTES = 256 * 1024
+const SEARCH_BINARY_PROBE_BYTES = 8 * 1024
+const MAX_SEARCH_LINE_CHARS = 300
+const isIgnoredDirectory = (name) => name === '.git' || name === 'node_modules' || name === '.state' || name.startsWith('.runtime-')
 const O = fs.constants
 
 export class WorkspacePolicyError extends Error {
@@ -268,12 +275,194 @@ export function createLocalWorkspacePolicy({ roots, protectedPaths } = {}) {
         closeAll(parents)
       }
     }
+    function workspaceParts(relativePath, { rootAllowed = false } = {}) {
+      if (rootAllowed && (relativePath === undefined || relativePath === '' || relativePath === '.')) return []
+      return parseRelative(relativePath)
+    }
+    function openDirectoryParts(parts) {
+      const fds = []
+      try {
+        let parent = rootFd
+        for (const component of parts) {
+          const fd = openDirectoryAt(parent, component)
+          fds.push(fd)
+          const stat = fs.fstatSync(fd, { bigint: true })
+          if (protectedIdentities.has(identityOf(stat))) fail('LOCAL_WORKSPACE_REJECTED', 'Protected path reached through the workspace')
+          parent = fd
+        }
+        return { parent, fds }
+      } catch (e) {
+        closeAll(fds)
+        if (e instanceof WorkspacePolicyError) throw e
+        fail('LOCAL_FILE_REJECTED', 'Path is not accessible in this workspace')
+      }
+    }
+    function openRegularFileAt(parent, component) {
+      let fd
+      try {
+        fd = fs.openSync(`/proc/self/fd/${parent}/${component}`, O.O_RDONLY | O.O_NOFOLLOW | O.O_NONBLOCK | O.O_CLOEXEC)
+        const stat = fs.fstatSync(fd, { bigint: true })
+        if (!stat.isFile()) fail('LOCAL_FILE_REJECTED', 'File is not accessible in this workspace')
+        if (stat.nlink !== 1n) fail('LOCAL_LINK_REJECTED', 'Only unshared regular files are supported')
+        if (protectedIdentities.has(identityOf(stat))) fail('LOCAL_WORKSPACE_REJECTED', 'Protected path reached through the workspace')
+        return { fd, stat }
+      } catch (e) {
+        if (fd !== undefined) { try { fs.closeSync(fd) } catch { /* ignore */ } }
+        if (e instanceof WorkspacePolicyError) throw e
+        fail('LOCAL_FILE_REJECTED', 'File is not accessible in this workspace')
+      }
+    }
+    function walkList(dirFd, prefix, remainingDepth, state) {
+      if (state.truncated) return
+      let dirents
+      try { dirents = fs.readdirSync(`/proc/self/fd/${dirFd}`, { encoding: 'utf8', withFileTypes: true }) }
+      catch { return }
+      dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      for (const dirent of dirents) {
+        if (state.truncated) return
+        const name = dirent.name
+        if (dirent.isSymbolicLink()) continue
+        const relative = prefix ? `${prefix}/${name}` : name
+        if (dirent.isDirectory()) {
+          if (isIgnoredDirectory(name)) continue
+          let childFd
+          try { childFd = openDirectoryAt(dirFd, name) } catch { continue }
+          try {
+            const stat = fs.fstatSync(childFd, { bigint: true })
+            if (protectedIdentities.has(identityOf(stat))) continue
+            if (state.entries.length >= MAX_LIST_ENTRIES) { state.truncated = true; return }
+            state.entries.push({ path: relative, type: 'dir' })
+            if (remainingDepth > 1) walkList(childFd, relative, remainingDepth - 1, state)
+          } finally {
+            try { fs.closeSync(childFd) } catch { /* ignore */ }
+          }
+          continue
+        }
+        if (!dirent.isFile()) continue
+        let opened
+        try { opened = openRegularFileAt(dirFd, name) } catch { continue }
+        try {
+          if (state.entries.length >= MAX_LIST_ENTRIES) { state.truncated = true; return }
+          state.entries.push({ path: relative, type: 'file', size: Number(opened.stat.size) })
+        } finally {
+          try { fs.closeSync(opened.fd) } catch { /* ignore */ }
+        }
+      }
+    }
+    function readSearchFile(fd, before, relativePath, state) {
+      state.scanned += 1
+      if (before.size > BigInt(MAX_SEARCH_FILE_BYTES)) return
+      const chunks = []
+      let total = 0
+      const chunk = Buffer.alloc(64 * 1024)
+      for (;;) {
+        const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, MAX_SEARCH_FILE_BYTES + 1 - total), null)
+        if (!n) break
+        total += n
+        if (total > MAX_SEARCH_FILE_BYTES) return
+        chunks.push(Buffer.from(chunk.subarray(0, n)))
+      }
+      const after = fs.fstatSync(fd, { bigint: true })
+      if (identityOf(after) !== identityOf(before) || after.nlink !== 1n || !after.isFile()) return
+      const buffer = Buffer.concat(chunks)
+      if (buffer.subarray(0, SEARCH_BINARY_PROBE_BYTES).includes(0)) return
+      const text = new TextDecoder('utf-8').decode(buffer)
+      const lines = text.split(/\r?\n/)
+      for (let i = 0; i < lines.length; i++) {
+        if (!lines[i].includes(state.query)) continue
+        if (state.matches.length >= MAX_SEARCH_MATCHES) { state.truncated = true; return }
+        let lineText = lines[i].trim()
+        if (lineText.length > MAX_SEARCH_LINE_CHARS) lineText = lineText.slice(0, MAX_SEARCH_LINE_CHARS)
+        state.matches.push({ path: relativePath, line: i + 1, text: lineText })
+      }
+    }
+    function walkSearch(dirFd, prefix, state) {
+      if (state.truncated) return
+      let dirents
+      try { dirents = fs.readdirSync(`/proc/self/fd/${dirFd}`, { encoding: 'utf8', withFileTypes: true }) }
+      catch { return }
+      dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      for (const dirent of dirents) {
+        if (state.truncated) return
+        const name = dirent.name
+        if (dirent.isSymbolicLink()) continue
+        const relative = prefix ? `${prefix}/${name}` : name
+        if (dirent.isDirectory()) {
+          if (isIgnoredDirectory(name)) continue
+          let childFd
+          try { childFd = openDirectoryAt(dirFd, name) } catch { continue }
+          try {
+            const stat = fs.fstatSync(childFd, { bigint: true })
+            if (protectedIdentities.has(identityOf(stat))) continue
+            walkSearch(childFd, relative, state)
+          } finally {
+            try { fs.closeSync(childFd) } catch { /* ignore */ }
+          }
+          continue
+        }
+        if (!dirent.isFile()) continue
+        if (state.scanned >= MAX_SEARCH_FILES) { state.truncated = true; return }
+        let opened
+        try { opened = openRegularFileAt(dirFd, name) } catch { continue }
+        try { readSearchFile(opened.fd, opened.stat, relative, state) }
+        finally { try { fs.closeSync(opened.fd) } catch { /* ignore */ } }
+      }
+    }
+    async function list(relativePath = '.', { depth = 1 } = {}) {
+      checkOpen()
+      if (!Number.isInteger(depth) || depth < 1 || depth > 3) fail('LOCAL_FILE_REJECTED', 'depth must be an integer from 1 to 3')
+      const parts = workspaceParts(relativePath, { rootAllowed: true })
+      const { parent, fds } = openDirectoryParts(parts)
+      const state = { entries: [], truncated: false }
+      try {
+        walkList(parent, parts.join('/'), depth, state)
+        return { entries: state.entries, truncated: state.truncated }
+      } finally {
+        closeAll(fds)
+      }
+    }
+    async function searchText(query, { path = '' } = {}) {
+      checkOpen()
+      if (typeof query !== 'string' || query.length < 1 || query.length > 200) {
+        fail('LOCAL_FILE_REJECTED', 'query must be a string of 1 to 200 characters')
+      }
+      const parts = workspaceParts(path, { rootAllowed: true })
+      const state = { query, matches: [], scanned: 0, truncated: false }
+      if (parts.length === 0) {
+        walkSearch(rootFd, '', state)
+        return { matches: state.matches, truncated: state.truncated, scanned: state.scanned }
+      }
+      const parentParts = parts.slice(0, -1)
+      const leaf = parts[parts.length - 1]
+      const { parent, fds } = openDirectoryParts(parentParts)
+      try {
+        let dirFd
+        try { dirFd = openDirectoryAt(parent, leaf) } catch { /* not a directory; try a file */ }
+        if (dirFd !== undefined) {
+          try {
+            const stat = fs.fstatSync(dirFd, { bigint: true })
+            if (protectedIdentities.has(identityOf(stat))) fail('LOCAL_WORKSPACE_REJECTED', 'Protected path reached through the workspace')
+            walkSearch(dirFd, parts.join('/'), state)
+          } finally {
+            try { fs.closeSync(dirFd) } catch { /* ignore */ }
+          }
+        } else {
+          if (state.scanned >= MAX_SEARCH_FILES) state.truncated = true
+          const opened = openRegularFileAt(parent, leaf)
+          try { readSearchFile(opened.fd, opened.stat, parts.join('/'), state) }
+          finally { try { fs.closeSync(opened.fd) } catch { /* ignore */ } }
+        }
+        return { matches: state.matches, truncated: state.truncated, scanned: state.scanned }
+      } finally {
+        closeAll(fds)
+      }
+    }
     function close() {
       if (closed) return
       closed = true
       try { fs.closeSync(rootFd) } catch { /* ignore */ }
     }
-    return { readText, writeText, close }
+    return { readText, writeText, list, searchText, close }
   }
   return { assertWorkspace, openWorkspace, roots: canonicalRoots, protectedPaths: protectedList }
 }
