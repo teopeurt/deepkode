@@ -40,6 +40,44 @@ async function request(method, path, { body, fetchImpl, base } = {}) {
   return text ? JSON.parse(text) : {};
 }
 
+/**
+ * POST /api/projects/:pid/goals — natural-language goal intake.
+ * 202 {intent:'investigate', card_id, run_id} | 200 {intent:'implement'} |
+ * 200 {intent:'question'|'unclear', question}. Non-2xx throws Error carrying
+ * status/code/detail for inline UI handling.
+ */
+export async function submitGoalRequest(pid, input, { fetchImpl, base } = {}) {
+  const body = {
+    text: input?.text,
+    ...(input?.confirm_local !== undefined ? { confirm_local: input.confirm_local === true } : {}),
+  };
+  const fetchFn = fetchImpl || fetch;
+  const res = await fetchFn(normalizeBase(base) + `/projects/${encodeURIComponent(pid)}/goals`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text().catch(() => '');
+  let parsed = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = {};
+  }
+  if (!res.ok) {
+    const code = isObject(parsed) && typeof parsed.code === 'string' ? parsed.code : '';
+    const detail = isObject(parsed) && typeof parsed.error === 'string'
+      ? parsed.error
+      : (res.statusText || 'Request failed');
+    const err = new Error(`${res.status} ${detail}${code ? ` (${code})` : ''}`);
+    err.status = res.status;
+    err.code = code;
+    err.detail = detail;
+    throw err;
+  }
+  return parsed;
+}
+
 /** POST /api/projects/:pid/workflows — start a FlowKit workflow card → 202 {card_id,run_id}. */
 export function startWorkflowRequest(pid, input, { fetchImpl, base } = {}) {
   const body = {

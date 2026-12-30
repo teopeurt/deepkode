@@ -11,6 +11,7 @@ const cleanOptional = (value) => {
 };
 
 const DECIMAL_REVISION = /^(0|[1-9][0-9]*)$/;
+const MAX_REPLY_NOTE_CHARS = 4000;
 
 const OUTCOME_STATES = new Set([
   'in_progress',
@@ -51,6 +52,16 @@ export function outcomeLabel(value) {
 /** Visual tone token for a goal outcome state (or normalised outcome object). */
 export function outcomeTone(value) {
   return OUTCOME_TONES[outcomeStateOf(value)] ?? 'muted';
+}
+
+/** True when the outcome reason only restates the (possibly truncated) final summary. */
+export function outcomeReasonRepeatsSummary(reason, summary) {
+  if (typeof reason !== 'string' || typeof summary !== 'string') return false;
+  const trimmedSummary = summary.trim();
+  if (trimmedSummary.length === 0) return false;
+  const core = reason.replace(/(?:\u2026|\.\.\.)\s*$/, '').trim();
+  if (core.length < 24) return false;
+  return trimmedSummary === core || trimmedSummary.startsWith(core);
 }
 
 const normalizeOutcome = (value) => {
@@ -252,10 +263,19 @@ export function workflowReplyActions(detail) {
   return normalizeWaitActions(detail.waitActions ?? detail.wait_actions);
 }
 
+/** Stored needs_input question (outcome reason) shown as the reply prompt; empty otherwise. */
+export function workflowReplyPrompt(detail) {
+  if (!isObject(detail)) return '';
+  const outcome = isObject(detail.outcome) ? detail.outcome : null;
+  if (!outcome || cleanString(outcome.state) !== 'needs_input') return '';
+  return cleanString(outcome.reason);
+}
+
 /**
  * Pure request builder for POST /api/workflows/:runId/update.
  * `confirm_local` is always true: the UI states that the reply continues in this
- * project workspace before the user clicks.
+ * project workspace before the user clicks. An optional bounded note is only
+ * included when non-empty; it is untrusted context, never authority.
  */
 export function buildWorkflowReplyRequest(input) {
   const value = isObject(input) ? input : {};
@@ -270,11 +290,23 @@ export function buildWorkflowReplyRequest(input) {
   if (!DECIMAL_REVISION.test(expectedRevision)) {
     throw new Error('workflow reply expectedRevision must be a decimal string');
   }
+  let note = '';
+  if (value.note !== undefined && value.note !== null) {
+    if (typeof value.note !== 'string') {
+      throw new Error('workflow reply note must be a string');
+    }
+    const trimmed = value.note.trim();
+    if ([...trimmed].length > MAX_REPLY_NOTE_CHARS) {
+      throw new Error(`workflow reply note must be at most ${MAX_REPLY_NOTE_CHARS} characters`);
+    }
+    note = trimmed;
+  }
   return {
     action,
     operationId,
     expectedRevision,
     waitId,
+    ...(note.length > 0 ? { note } : {}),
     confirm_local: true,
   };
 }

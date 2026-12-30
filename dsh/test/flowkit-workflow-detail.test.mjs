@@ -24,7 +24,7 @@ function makeBoard() {
   };
 }
 
-function makeService({ readSessionEvents = null, storage: existing } = {}) {
+function makeService({ readSessionEvents = null, storage: existing, activityToken = null } = {}) {
   const dir = existing ? null : mkdtempSync(join(tmpdir(), 'flowkit-workflow-detail-'));
   const storage = existing ?? new Storage(join(dir, 'test.db'));
   if (!existing) storage.upsertProject('p-1', 'P1', join(tmpdir(), 'fk-detail-proj'), '{}');
@@ -34,7 +34,7 @@ function makeService({ readSessionEvents = null, storage: existing } = {}) {
     board,
     storage,
     tasks,
-    config: { socket: null, activityToken: null, activitySocket: join(tmpdir(), 'unused.sock'), namespace: 'deepkode' },
+    config: { socket: null, activityToken, activitySocket: join(tmpdir(), 'unused.sock'), namespace: 'deepkode' },
     readSessionEvents,
     pollDelayMs: 1,
   });
@@ -798,6 +798,205 @@ test('GET detail exposes goal outcome and bounded result steps for historical sh
       assert.ok(view.result.steps.length <= MAX_RESULT_STEPS);
       for (const step of view.result.steps) assert.ok(step.text.length <= MAX_RESULT_TEXT);
     }
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('workflowResult maps investigate_step rows, final answer summary and bounded evidence', () => {
+  const rows = [
+    row('wf-inv:kernel.system_step:investigate_step:10', {
+      step: 10,
+      output: {
+        investigate: {
+          decision: 'finish',
+          answer: {
+            text: 'The total is 120 in docs/notes.md',
+            evidence: [
+              { path: 'docs/notes.md', line: 1, quote: 'invoice total is stored here: 120' },
+              { path: 'src/a.js' },
+            ],
+          },
+        },
+      },
+      session_id: 'task-10',
+    }),
+    row('wf-inv:kernel.system_step:investigate_step:2', {
+      step: 2,
+      output: { investigate: { decision: 'ask', question: 'Which total?' } },
+      session_id: 'task-2',
+    }),
+    row('wf-inv:kernel.system_step:investigate_step:1', {
+      step: 1,
+      output: { investigate: { decision: 'tool', observation: 'read_workspace_text({"path":"a.txt"}) -> hello world' } },
+      session_id: 'task-1',
+    }),
+  ];
+  const result = workflowResult({ run: {}, activityRows: rows });
+  assert.deepEqual(result.steps, [
+    { stage: 'investigate', activity: 'investigate_step', sessionId: 'task-1', text: 'read_workspace_text({"path":"a.txt"}): hello world' },
+    { stage: 'investigate', activity: 'investigate_step', sessionId: 'task-2', text: 'Asked: Which total?' },
+    { stage: 'investigate', activity: 'investigate_step', sessionId: 'task-10', text: 'The total is 120 in docs/notes.md' },
+  ]);
+  assert.equal(result.summary, 'The total is 120 in docs/notes.md');
+  assert.deepEqual(result.evidence, [
+    'docs/notes.md:1 — invoice total is stored here: 120',
+    'src/a.js',
+  ]);
+  assert.equal(result.truncated, false);
+
+  const noAnswer = workflowResult({
+    run: {},
+    activityRows: [rows[2]],
+  });
+  assert.equal(noAnswer.summary, null);
+  assert.deepEqual(noAnswer.steps.map((step) => step.activity), ['investigate_step']);
+});
+
+test('GET detail exposes investigation needs_input question, owner reply actions, final answer and budget failure', async () => {
+  const fixture = makeService({ readSessionEvents: async () => [], activityToken: 'callback-token' });
+  const template = {
+    id: 'deepkode-investigate',
+    initialStage: 'investigate',
+    stages: {
+      investigate: {
+        steady: true,
+        actions: {
+          continue: { to: 'investigate', kind: 'system' },
+          ask: { to: 'awaiting_owner', kind: 'system' },
+          finish: { to: 'done', kind: 'system' },
+          fail: { to: 'failed', kind: 'system' },
+        },
+      },
+      awaiting_owner: {
+        steady: true,
+        pendingRole: 'owner',
+        actions: {
+          clarify: { to: 'investigate', kind: 'human' },
+          stop: { to: 'failed', kind: 'human' },
+        },
+      },
+      done: { final: true },
+      failed: { final: true },
+    },
+  };
+  const context = { projectId: 'p-1', cardId: 'c-1', organizationId: 'p-1', workflowTemplate: template };
+  const question = 'Which invoice total should be authoritative?';
+  const answerText = 'The total is 120 in docs/notes.md';
+  const budgetText = 'Investigation step budget of 2 steps reached; stopping with an explicit budget finish and no further tool calls.';
+  const observationText = 'read_workspace_text({"path":"docs/notes.md"}) -> invoice total is stored here: 120';
+  fixture.board.projection.projects['p-1'].cards['c-1'] = {
+    id: 'c-1', title: 'Investigation', description: 'Investigate invoice total', kind: 'workflow', executions: {},
+  };
+  try {
+    addRun(fixture.storage, {
+      runId: 'wf-inv-wait',
+      status: 'Waiting',
+      stage: 'awaiting_owner',
+      context,
+      run: {
+        revision: 3,
+        status: 'Waiting',
+        stage: 'awaiting_owner',
+        projections: { kernelState: { phase: 'human', state: { pendingRole: 'owner' } } },
+      },
+    });
+    addActivity(fixture.storage, 'wf-inv-wait', 'wf-inv-wait:kernel.system_step:investigate_step:1', {
+      step: 1,
+      output: { investigate: { decision: 'tool', observation: observationText } },
+      session_id: 'task-1',
+    }, 1);
+    addActivity(fixture.storage, 'wf-inv-wait', 'wf-inv-wait:kernel.system_step:investigate_step:2', {
+      step: 2,
+      output: { investigate: { decision: 'ask', question } },
+      session_id: 'task-2',
+    }, 2);
+
+    const waiting = await fixture.service.getWorkflow('wf-inv-wait');
+    assert.deepEqual(waiting.outcome, {
+      state: 'needs_input',
+      reason: question,
+      source: 'investigate',
+      verified: 'none',
+    });
+    assert.ok(waiting.waitId, 'investigation owner wait exposes a wait identity');
+    assert.equal(waiting.wait_id, waiting.waitId);
+    assert.deepEqual(waiting.waitActions, ['clarify', 'stop']);
+    assert.deepEqual(waiting.result.steps.map((step) => step.activity), ['investigate_step', 'investigate_step']);
+
+    addRun(fixture.storage, {
+      runId: 'wf-inv-done',
+      status: 'Completed',
+      stage: 'done',
+      context,
+      run: {
+        status: 'Completed',
+        stage: 'done',
+        projections: { kernelState: { events: transitionEvents([[1, 'investigate', 'done', 'finish']]) } },
+      },
+    });
+    addActivity(fixture.storage, 'wf-inv-done', 'wf-inv-done:kernel.system_step:investigate_step:1', {
+      step: 1,
+      output: { investigate: { decision: 'tool', observation: observationText } },
+      session_id: 'task-1',
+    }, 1);
+    addActivity(fixture.storage, 'wf-inv-done', 'wf-inv-done:kernel.system_step:investigate_step:2', {
+      step: 2,
+      output: {
+        investigate: {
+          decision: 'finish',
+          answer: {
+            text: answerText,
+            evidence: [{ path: 'docs/notes.md', line: 1, quote: 'invoice total is stored here: 120' }],
+          },
+        },
+      },
+      session_id: 'task-2',
+    }, 2);
+    const done = await fixture.service.getWorkflow('wf-inv-done');
+    assert.deepEqual(done.outcome, {
+      state: 'succeeded',
+      reason: answerText,
+      source: 'investigate',
+      verified: 'none',
+    });
+    assert.equal(done.result.summary, answerText);
+    assert.deepEqual(done.result.evidence, ['docs/notes.md:1 — invoice total is stored here: 120']);
+    assert.deepEqual(done.detail.result.steps, [
+      { stage: 'investigate', activity: 'investigate_step', sessionId: 'task-1', text: observationText.replace(' -> ', ': ') },
+      { stage: 'investigate', activity: 'investigate_step', sessionId: 'task-2', text: answerText },
+    ]);
+
+    addRun(fixture.storage, {
+      runId: 'wf-inv-budget',
+      status: 'Completed',
+      stage: 'failed',
+      context,
+      run: {
+        status: 'Completed',
+        stage: 'failed',
+        projections: { kernelState: { events: transitionEvents([[1, 'investigate', 'failed', 'fail']]) } },
+      },
+    });
+    addActivity(fixture.storage, 'wf-inv-budget', 'wf-inv-budget:kernel.system_step:investigate_step:1', {
+      step: 1,
+      output: { investigate: { decision: 'tool', observation: observationText } },
+      session_id: 'task-1',
+    }, 1);
+    addActivity(fixture.storage, 'wf-inv-budget', 'wf-inv-budget:kernel.system_step:investigate_step:2', {
+      step: 2,
+      output: { investigate: { decision: 'finish', answer: { text: budgetText, evidence: [] }, budgetExhausted: true } },
+      session_id: 'task-2',
+    }, 2);
+    const budget = await fixture.service.getWorkflow('wf-inv-budget');
+    assert.deepEqual(budget.outcome, {
+      state: 'unsuccessful',
+      reason: budgetText,
+      source: 'investigate',
+      verified: 'none',
+    });
+    assert.equal(budget.result.summary, budgetText);
+    assert.deepEqual(budget.result.evidence, []);
   } finally {
     await fixture.cleanup();
   }

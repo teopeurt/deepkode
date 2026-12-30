@@ -106,7 +106,7 @@ export async function createCard(pid: string, input: CreateCardInput): Promise<{
 // The wire contract lives in workflow-client.mjs (dependency-free JS, exercised by
 // node --test with a stubbed fetch); these typed wrappers are the surface the UI imports.
 // @ts-expect-error workflow-client.mjs ships no type declarations (allowJs is off by design)
-import { startWorkflowRequest, getWorkflowRequest, cancelWorkflowRequest, updateWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
+import { startWorkflowRequest, submitGoalRequest, getWorkflowRequest, cancelWorkflowRequest, updateWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
 // @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
 import { buildWorkflowReplyRequest } from '../views/workflowDetail.mjs';
 
@@ -251,6 +251,23 @@ export async function startWorkflow(pid: string, input: StartWorkflowInput): Pro
   return (await startWorkflowRequest(pid, input)) as { card_id: string; run_id: string };
 }
 
+/** POST /api/projects/:pid/goals body. */
+export interface SubmitGoalInput {
+  text: string;
+  confirm_local?: boolean;
+}
+
+/** Goal intent classification response (202 investigate / 200 implement / 200 question). */
+export type SubmitGoalResponse =
+  | { intent: 'investigate'; card_id: string; run_id: string }
+  | { intent: 'implement' }
+  | { intent: 'question' | 'unclear'; question: string };
+
+/** Submit a natural-language goal; investigate starts a run, implement opens the requirement modal. */
+export async function submitGoal(pid: string, input: SubmitGoalInput): Promise<SubmitGoalResponse> {
+  return (await submitGoalRequest(pid, input)) as SubmitGoalResponse;
+}
+
 /** GET /api/workflows/:runId —— workflow run detail. */
 export function getWorkflow(runId: string): Promise<WorkflowRunDetail> {
   return getWorkflowRequest(runId) as Promise<WorkflowRunDetail>;
@@ -266,6 +283,8 @@ export interface WorkflowUpdateInput {
   action: string;
   expectedRevision: string;
   waitId: string;
+  /** Optional bounded untrusted context note; omitted when empty. */
+  note?: string;
 }
 
 export interface WorkflowUpdateResponse {
@@ -301,6 +320,7 @@ export async function updateWorkflow(runId: string, input: WorkflowUpdateInput):
     operationId: crypto.randomUUID(),
     expectedRevision: input.expectedRevision,
     waitId: input.waitId,
+    ...(input.note !== undefined ? { note: input.note } : {}),
   }) as Record<string, unknown>;
   try {
     return (await updateWorkflowRequest(runId, body)) as WorkflowUpdateResponse;

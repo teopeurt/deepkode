@@ -130,6 +130,83 @@ const branchEntries = (rows) => {
   return out
 }
 
+const isInvestigateRef = (ref) => (
+  ref === 'investigate_step' || ref.startsWith('investigate_step:') || ref.startsWith('investigate_step#')
+)
+
+const investigateEntries = (rows) => {
+  const out = []
+  let order = 0
+  for (const row of rows) {
+    if (row.malformed || row.handler !== 'kernel.system_step' || !isInvestigateRef(row.ref)) continue
+    const output = isPlainObject(row.state.output) ? row.state.output : null
+    if (!output) continue
+    const inv = isPlainObject(output.investigate)
+      ? output.investigate
+      : ((output.decision !== undefined || output.observation !== undefined
+        || output.question !== undefined || output.answer !== undefined) ? output : null)
+    if (!inv) continue
+    const refMatch = /^investigate_step(?::|#)(\d+)$/.exec(row.ref)
+    const stateStep = Number(row.state.step)
+    const step = Number.isInteger(stateStep) && stateStep > 0 ? stateStep : (refMatch ? Number(refMatch[1]) : null)
+    out.push({ step: Number.isInteger(step) ? step : null, order: order++, inv })
+  }
+  out.sort((a, b) => {
+    const aStep = a.step ?? Number.MAX_SAFE_INTEGER
+    const bStep = b.step ?? Number.MAX_SAFE_INTEGER
+    if (aStep !== bStep) return aStep - bStep
+    return a.order - b.order
+  })
+  return out
+}
+
+const investigateQuestion = (rows) => {
+  const entries = investigateEntries(rows)
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const question = entries[i].inv.question
+    if (typeof question === 'string' && question.trim()) return cleanText(question, MAX_OUTCOME_REASON)
+  }
+  return ''
+}
+
+const investigateAnswerText = (rows) => {
+  const entries = investigateEntries(rows)
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const answer = entries[i].inv.answer
+    if (isPlainObject(answer) && typeof answer.text === 'string' && answer.text.trim()) {
+      return cleanText(answer.text, MAX_OUTCOME_REASON)
+    }
+  }
+  return ''
+}
+
+const investigateBudgetText = (rows) => {
+  const entries = investigateEntries(rows)
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const inv = entries[i].inv
+    if (inv.budgetExhausted !== true) continue
+    const answer = isPlainObject(inv.answer) && typeof inv.answer.text === 'string'
+      ? cleanText(inv.answer.text, MAX_OUTCOME_REASON)
+      : ''
+    return answer.length > 0 ? answer : 'Investigation step budget reached.'
+  }
+  return ''
+}
+
+const investigateLastText = (rows) => {
+  const entries = investigateEntries(rows)
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const inv = entries[i].inv
+    if (isPlainObject(inv.answer) && typeof inv.answer.text === 'string' && inv.answer.text.trim()) {
+      return cleanText(inv.answer.text, MAX_OUTCOME_REASON)
+    }
+    if (typeof inv.observation === 'string' && inv.observation.trim()) {
+      return cleanText(inv.observation, MAX_OUTCOME_REASON)
+    }
+  }
+  return ''
+}
+
 const synthesisSummary = (rows) => {
   let text = ''
   for (const row of rows) {
@@ -316,6 +393,15 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
   if (statusName === 'Waiting') {
     const kernelState = isPlainObject(snapshot.projections?.kernelState) ? snapshot.projections.kernelState : {}
     if (kernelState.phase === 'human') {
+      const question = investigateQuestion(rows)
+      if (question) {
+        return {
+          state: 'needs_input',
+          reason: boundedReason(question),
+          source: 'investigate',
+          verified,
+        }
+      }
       const role = cleanText(kernelState.state?.pendingRole, 60)
       return {
         state: 'needs_input',
@@ -334,11 +420,20 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
 
   if (statusName === 'Completed') {
     if (stageName === 'done') {
+      const answerText = investigateAnswerText(rows)
+      if (answerText) {
+        return { state: 'succeeded', reason: boundedReason(answerText, 'Completed'), source: 'investigate', verified }
+      }
       const synthesis = synthesisSummary(rows)
       if (synthesis) {
         return { state: 'succeeded', reason: boundedReason(synthesis, 'Completed'), source: 'synthesize', verified }
       }
       return { state: 'succeeded', reason: 'Completed', source: 'engine', verified }
+    }
+
+    const budgetText = investigateBudgetText(rows)
+    if (budgetText) {
+      return { state: 'unsuccessful', reason: boundedReason(budgetText), source: 'investigate', verified }
     }
 
     const texts = failureTexts(snapshot)
@@ -352,7 +447,10 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
     const last = intoFinal.length > 0 ? intoFinal[intoFinal.length - 1] : null
     const fromStage = typeof last?.from === 'string' ? last.from : ''
 
-    if (fromStage === 'triage') {
+    if (fromStage === 'investigate') {
+      const text = investigateLastText(rows)
+      if (text) return { state: 'unsuccessful', reason: boundedReason(text), source: 'investigate', verified }
+    } else if (fromStage === 'triage') {
       const text = triageExplanation(rows)
       if (text) return { state: 'unsuccessful', reason: boundedReason(text), source: 'triage', verified }
     } else if (fromStage === 'assess') {
@@ -373,6 +471,7 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
     // No recognised transition source: fall back to the last stored agent
     // explanation in reverse workflow order.
     const fallbacks = [
+      { text: investigateLastText(rows), source: 'investigate' },
       { text: synthesisSummary(rows), source: 'synthesize' },
       { text: assessExplanation(rows), source: 'assess' },
       { text: triageExplanation(rows), source: 'triage' },

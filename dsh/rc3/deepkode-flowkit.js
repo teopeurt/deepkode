@@ -43,6 +43,12 @@ import {
   validateWorkflowDefinition,
 } from './flowkit-definition.js'
 import { normalizeWorkflowTemplate } from './flowkit-template.js'
+import {
+  INVESTIGATE_DEFINITION_ID,
+  compileInvestigateDefinition,
+  normalizeInvestigateTemplate,
+} from './flowkit-investigate-template.js'
+import { createInvestigateActivities, mergeInvestigateHandlers } from './flowkit-investigate.js'
 import { goalOutcome } from './flowkit-outcome.mjs'
 import { workflowResult } from './flowkit-result.mjs'
 import {
@@ -61,6 +67,16 @@ import {
 
 export const name = 'deepkode-flowkit'
 export const inject = ['deepkodeBoard', 'deepkodeStorage', 'deepkodeTasks']
+
+// Card title for an investigation started from a natural-language goal: the
+// first non-empty line, whitespace-collapsed and clipped, so goal-created
+// cards never show as '(untitled)'.
+export function deriveInvestigateTitle(goal) {
+  const line = String(goal ?? '').split(/\r?\n/).find((entry) => entry.trim().length > 0) ?? ''
+  const collapsed = line.replace(/\s+/g, ' ').trim()
+  if (!collapsed) return '(untitled)'
+  return collapsed.length > 100 ? `${collapsed.slice(0, 99).trimEnd()}\u2026` : collapsed
+}
 
 const TERMINAL_STATUSES = new Set(['Completed', 'Failed', 'Cancelled', 'Terminated'])
 const MAX_BRIEF_TITLE = 512
@@ -216,6 +232,7 @@ export function createFlowkitService({
   activitiesFactory,
   createBridge,
   activityContext,
+  kb,
   readSessionEvents = null,
   pollDelayMs = 100,
   /** Idle cycles before the run is reported stalled (100ms default poll). */
@@ -408,6 +425,24 @@ export function createFlowkitService({
     return JSON.parse(JSON.stringify(FLOWKIT_DEFINITION))
   }
 
+  /** Stored investigate template row (id deepkode-investigate) or defaults pinned in code. */
+  function activeInvestigateTemplate() {
+    try {
+      if (typeof storage.getWorkflowDefinition === 'function') {
+        const row = storage.getWorkflowDefinition(INVESTIGATE_DEFINITION_ID)
+        if (row && typeof row.definition_json === 'string' && row.definition_json.trim().length > 0) {
+          const parsed = JSON.parse(row.definition_json)
+          if (isPlainObject(parsed) && (parsed.id === undefined || parsed.id === INVESTIGATE_DEFINITION_ID)) {
+            return normalizeInvestigateTemplate(parsed)
+          }
+        }
+      }
+    } catch {
+      // corrupt/missing stored row -> pinned defaults
+    }
+    return normalizeInvestigateTemplate({})
+  }
+
   // ---------- Human update validation / wait identity / view ----------
 
   const parseContext = (row) => {
@@ -549,7 +584,21 @@ export function createFlowkitService({
     return value
   }
 
-  const UPDATE_OPTION_KEYS = new Set(['operationId', 'expectedRevision', 'action', 'confirmLocal', 'waitId'])
+  const MAX_UPDATE_NOTE_CHARS = 4000
+
+  const normalizeUpdateNote = (value) => {
+    if (value === undefined) return undefined
+    if (typeof value !== 'string') throw invalidUpdate('update note must be a string')
+    if ([...value].length > MAX_UPDATE_NOTE_CHARS) {
+      throw invalidUpdate(`update note exceeds ${MAX_UPDATE_NOTE_CHARS} characters`)
+    }
+    if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) {
+      throw invalidUpdate('update note contains an unsupported control character')
+    }
+    return value
+  }
+
+  const UPDATE_OPTION_KEYS = new Set(['operationId', 'expectedRevision', 'action', 'confirmLocal', 'waitId', 'note'])
 
   const validateUpdateOptions = (options) => {
     if (!isPlainObject(options)) throw invalidUpdate('update body must be a plain object')
@@ -563,12 +612,14 @@ export function createFlowkitService({
     if (options.confirmLocal !== undefined && typeof options.confirmLocal !== 'boolean') {
       throw invalidUpdate('update confirmLocal must be a boolean')
     }
+    const note = normalizeUpdateNote(options.note)
     return {
       operationId: normalizeUpdateOperationId(options.operationId),
       revision: normalizeUpdateRevision(options.expectedRevision),
       action: normalizeUpdateAction(options.action),
       confirmLocal: options.confirmLocal === true,
       waitId: options.waitId,
+      ...(note !== undefined ? { note } : {}),
     }
   }
 
@@ -673,14 +724,23 @@ export function createFlowkitService({
 
   /** Resolve activity handlers: injected map → injected factory → dynamic import (production). */
   async function resolveActivities(injectedActivities) {
-    if (injectedActivities) return injectedActivities
-    if (activities) return activities
+    const withInvestigate = (base) => {
+      if (!base) return base
+      if (typeof base === 'function') return base
+      const investigate = createInvestigateActivities({
+        ...(activityContext ?? {}),
+        ...(kb !== undefined ? { kb } : {}),
+      })
+      return mergeInvestigateHandlers(base, investigate)
+    }
+    if (injectedActivities) return withInvestigate(injectedActivities)
+    if (activities) return withInvestigate(activities)
     const factory = activitiesFactory ?? (async () => {
       const mod = await import('./flowkit-activities.js')
       if (typeof mod.createFlowkitActivities !== 'function') return null
       return mod.createFlowkitActivities(activityContext ?? {})
     })
-    return factory()
+    return withInvestigate(await factory())
   }
 
   /** Start the activity callback bridge once, before any run reaches the executor. */
@@ -981,6 +1041,127 @@ export function createFlowkitService({
     return { runId, cardId: card.id }
   }
 
+  /**
+   * Goal-first investigation variant: same card/linkage/confirm-local/namespace
+   * semantics as startWorkflow, but pins the deepkode-investigate portable
+   * definition and complete host template on the run.
+   */
+  async function startInvestigation({ project, goal, title, confirmLocal, cardId } = {}) {
+    assertAvailable()
+    const pid = project?.id
+    if (!pid) throw flowkitError('a registered project is required to start an investigation', 'FLOWKIT_INVALID_REQUEST')
+    if (typeof goal !== 'string' || goal.trim().length === 0) {
+      throw flowkitError('an investigation goal is required', 'FLOWKIT_INVALID_REQUEST')
+    }
+    const nextGoal = goal
+    if (cfg.localMode) {
+      if (confirmLocal !== true) {
+        throw flowkitError('Confirm editing the original local directory before starting a workflow card', 'LOCAL_CONFIRMATION_REQUIRED')
+      }
+      tasks.assertLocalCardReady({ project_id: pid })
+    }
+    const handlers = await resolveActivities()
+    if (!handlers) {
+      throw flowkitError('FlowKit activity handlers are not available (no createFlowkitActivities implementation)', 'FLOWKIT_ACTIVITIES_MISSING')
+    }
+
+    let card
+    let nextTitle
+    let nextDescription
+    if (cardId) {
+      const latest = storage.getWorkflowRunByCard(cfg.namespace, cardId)
+      if (latest && !TERMINAL_STATUSES.has(latest.status)) {
+        throw flowkitError(`a workflow already exists for card '${cardId}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+      card = board.projection.projects?.[pid]?.cards?.[cardId]
+      if (!card) throw flowkitError(`card '${cardId}' not in project '${pid}'`, 'FLOWKIT_INVALID_REQUEST')
+      nextTitle = (typeof title === 'string' && title.trim().length > 0) ? title.trim() : (card.title ?? '(untitled)')
+      nextDescription = nextGoal
+    } else {
+      const created = Date.now()
+      const newId = `c-${created.toString(36)}-${randomUUID().slice(0, 4)}`
+      nextTitle = (typeof title === 'string' && title.trim().length > 0) ? title.trim() : deriveInvestigateTitle(nextGoal)
+      nextDescription = nextGoal
+      card = {
+        id: newId,
+        title: nextTitle,
+        description: nextDescription,
+        kind: 'workflow',
+        milestone: null,
+        criteria: null,
+        deps: [],
+        created_at: created,
+      }
+      board.ensureCard(pid, card)
+      storage.upsertCard({
+        id: newId, project_id: pid, title: card.title, description: card.description,
+        kind: 'workflow', milestone: null, criteria: null, deps: [], budget: null, created_at: created,
+      })
+    }
+
+    await ensureBridge(handlers)
+
+    if (cardId) {
+      const latest = storage.getWorkflowRunByCard(cfg.namespace, card.id)
+      if (latest && !TERMINAL_STATUSES.has(latest.status)) {
+        throw flowkitError(`a workflow already exists for card '${card.id}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+    }
+
+    const runId = `wf-${randomUUID()}`
+    const workflowTemplate = activeInvestigateTemplate()
+    const definitionJson = JSON.stringify(compileInvestigateDefinition(workflowTemplate))
+    try {
+      storage.createWorkflowRun({
+        run_id: runId, namespace: cfg.namespace, card_id: card.id, project_id: pid,
+        status: 'Starting', stage: 'investigate', run_json: '{}',
+        context_json: JSON.stringify({
+          projectId: pid, cardId: card.id, organizationId: pid, title: nextTitle, description: nextDescription,
+          localMode: cfg.localMode, handlerRegistryVersion: cfg.handlerRegistryVersion,
+          workflowTemplate: JSON.parse(JSON.stringify(workflowTemplate)),
+        }),
+      })
+    } catch (error) {
+      if (/UNIQUE/.test(String(error?.message))) {
+        throw flowkitError(`a workflow already exists for card '${card.id}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+      throw error
+    }
+
+    if (cardId) {
+      storage.upsertCard({
+        id: card.id, project_id: pid, title: nextTitle, description: nextDescription,
+        kind: card.kind ?? 'workflow', milestone: card.milestone ?? null,
+        criteria: card.criteria ?? null, deps: card.deps ?? [], budget: card.budget ?? null,
+        created_at: card.created_at ?? Date.now(),
+      })
+      card.title = nextTitle
+      card.description = nextDescription
+    }
+
+    const subject = {
+      projectId: pid,
+      cardId: card.id,
+      organizationId: pid,
+      workspace: project.path ?? null,
+      title: nextTitle,
+      description: nextDescription,
+      goal: nextDescription,
+      localMode: cfg.localMode,
+      handlerRegistryVersion: cfg.handlerRegistryVersion,
+    }
+    launchDriver(runId, () => client.startKernel({
+      namespace: cfg.namespace,
+      runId,
+      definitionJson,
+      inputJson: JSON.stringify(subject),
+    }).then((started) => {
+      if (isStopped(runId)) return
+      return persistSnapshot(runId, started?.run)
+    }))
+    return { card_id: card.id, run_id: runId }
+  }
+
   async function getWorkflow(runId) {
     const row = storage.getWorkflowRun(runId)
     if (!row) throw flowkitError(`workflow run '${runId}' not found`, 'FLOWKIT_NOT_FOUND')
@@ -1044,6 +1225,28 @@ export function createFlowkitService({
     const template = pinnedTemplate(row)
     validateUpdateAction(template, parsedOptions.action, snapshot, parsedOptions.revision.big)
 
+    // The executor's Update pump can run the next step before this request
+    // returns and persists the accepted snapshot. Record the note for that
+    // window keyed to the expected revision; the durable clarify transition
+    // in the snapshot stays authoritative once it arrives.
+    const pendingNote = parsedOptions.note !== undefined && parsedOptions.note.trim().length > 0
+      ? parsedOptions.note
+      : ''
+    const rememberPendingNote = (note) => {
+      try {
+        storage.upsertWorkflowActivityState?.({
+          run_id: row.run_id,
+          operation_key: `${row.run_id}:host.owner_note`,
+          state_json: JSON.stringify({
+            note: note ?? '',
+            expectedRevision: parsedOptions.revision.text,
+            at: note ? Date.now() : 0,
+          }),
+        })
+      } catch { /* best effort: the bridge window is advisory */ }
+    }
+    if (pendingNote) rememberPendingNote(pendingNote)
+
     let returnedRun
     try {
       const result = await client.updateKernel({
@@ -1055,15 +1258,19 @@ export function createFlowkitService({
         projectId: row.project_id,
         cardId: row.card_id,
         authorization: cfg.activityToken,
+        ...(parsedOptions.note !== undefined ? { note: parsedOptions.note } : {}),
       })
       returnedRun = result?.run
     } catch (error) {
+      if (pendingNote) rememberPendingNote(null)
       throw updateExecutorError(error)
     }
     if (!isPlainObject(returnedRun)) {
+      if (pendingNote) rememberPendingNote(null)
       throw flowkitError('FlowKit Update returned no run snapshot', 'FLOWKIT_UNAVAILABLE')
     }
     const effective = persistSnapshot(row.run_id, returnedRun) ?? returnedRun
+    if (pendingNote) rememberPendingNote(null)
     wakeRun(row.run_id)
     const updated = storage.getWorkflowRun(row.run_id) ?? row
     return buildWorkflowView(updated, effective)
@@ -1396,6 +1603,7 @@ export function createFlowkitService({
     available,
     namespace,
     startWorkflow,
+    startInvestigation,
     getWorkflow,
     updateWorkflow,
     cancelWorkflow,
@@ -1412,11 +1620,13 @@ export function apply(ctx, config = {}) {
   const board = ctx.get('deepkodeBoard')
   const storage = ctx.get('deepkodeStorage')?.storage
   const tasks = ctx.get('deepkodeTasks')
+  const kb = ctx.get('deepkodeKb') ?? null
   const sessionData = ctx.get?.('sessionData') ?? ctx.sessionData ?? null
   const service = createFlowkitService({
     board,
     storage,
     tasks,
+    kb,
     config,
     readSessionEvents: sessionData && typeof sessionData.open === 'function'
       ? async (sessionId) => {
@@ -1431,6 +1641,7 @@ export function apply(ctx, config = {}) {
       board,
       storage,
       tasks,
+      kb,
       handlerRegistryVersion: pick(config.handlerRegistryVersion, process.env.DEEPKODE_FLOWKIT_HANDLER_REGISTRY_VERSION) ?? 'deepkode-v1',
     },
   })

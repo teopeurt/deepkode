@@ -13,8 +13,11 @@ import {
 import { LoadingState } from '../components/LoadingState';
 import { StatusPill } from '../components/StatusPill';
 import { RetryWorkflowModal } from '../components/modals/RetryWorkflowModal';
+import { NewTaskModal } from '../components/modals/NewTaskModal';
 // @ts-expect-error pure board module ships no type declarations (allowJs is off by design)
 import { boardColumns, canRetryWorkflow, workflowPill } from './workflowBoard.mjs';
+// @ts-expect-error pure goal-intake helpers ship no type declarations (allowJs is off by design)
+import { buildGoalRequest, interpretGoalResponse } from './goalIntake.mjs';
 
 interface BoardColumn {
   id: string;
@@ -39,12 +42,19 @@ export function BoardView({ pid }: { pid: string }) {
   const revision = useProjection((s) => s.revision);
   const conn = useProjection((s) => s.conn);
   const loading = useProjection((s) => s.loading);
+  const localMode = useProjection((s) => s.localMode);
   const toast = useUi((s) => s.toast);
   const [definition, setDefinition] = useState<api.WorkflowDefinitionShape | null>(null);
   const [defLoading, setDefLoading] = useState(true);
   const [milestoneFilter, setMilestoneFilter] = useState<string | null>(null);
   const [wfById, setWfById] = useState<Record<string, api.WorkflowSummary | null>>({});
   const [retryTarget, setRetryTarget] = useState<string | null>(null);
+  const [goalText, setGoalText] = useState('');
+  const [goalConfirmLocal, setGoalConfirmLocal] = useState(false);
+  const [goalBusy, setGoalBusy] = useState(false);
+  const [goalError, setGoalError] = useState('');
+  const [goalQuestion, setGoalQuestion] = useState<{ intent: string; question: string } | null>(null);
+  const [goalModalText, setGoalModalText] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -106,6 +116,136 @@ export function BoardView({ pid }: { pid: string }) {
     if (sid) toast('Rerun = new execution generation (the original event stream is kept for diffing)');
   };
 
+  const submitGoalIntake = async () => {
+    const text = goalText.trim();
+    if (!text || goalBusy) return;
+    if (localMode && !goalConfirmLocal) {
+      setGoalError('Confirm editing the original local directory before starting an investigation.');
+      return;
+    }
+    setGoalBusy(true);
+    setGoalError('');
+    setGoalQuestion(null);
+    try {
+      const request = buildGoalRequest(goalText, localMode ? goalConfirmLocal : false);
+      const body = await api.submitGoal(pid, request);
+      const result = interpretGoalResponse(body?.intent === 'investigate' ? 202 : 200, body);
+      if (result.mode === 'started') {
+        setGoalText('');
+        setGoalBusy(false);
+        const projection = useProjection.getState();
+        void projection.loadProject(pid).then(() => projection.loadCard(result.cardId));
+        useUi.getState().setRoute({ openId: result.cardId, tab: 'result' });
+        writeHash(pid, 'board', result.cardId, 'result');
+        toast('Investigation started');
+        return;
+      }
+      if (result.mode === 'open_modal') {
+        setGoalBusy(false);
+        setGoalText('');
+        setGoalModalText(text);
+        return;
+      }
+      if (result.mode === 'question') {
+        setGoalBusy(false);
+        setGoalQuestion({ intent: result.intent, question: result.question });
+        return;
+      }
+      setGoalBusy(false);
+      setGoalError(result.error || 'Goal request failed');
+    } catch (e) {
+      setGoalBusy(false);
+      const err = e as { status?: number; code?: string; detail?: string; message?: string };
+      const interpreted = interpretGoalResponse(err?.status ?? 503, {
+        error: err?.detail ?? err?.message ?? 'Goal request failed',
+        code: err?.code,
+      });
+      setGoalError(interpreted.mode === 'error' ? (interpreted.error || 'Goal request failed') : (err?.message || 'Goal request failed'));
+    }
+  };
+
+  const goalPanel = (
+    <div
+      className="kgoal-panel"
+      style={{
+        margin: '0 20px 8px',
+        padding: 10,
+        border: '1px solid var(--line)',
+        borderRadius: 8,
+        background: 'var(--surface)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 6,
+      }}
+    >
+      <label htmlFor="goal-intake-text" style={{ fontSize: 11.5, color: 'var(--text2)' }}>New goal</label>
+      <textarea
+        id="goal-intake-text"
+        rows={2}
+        value={goalText}
+        disabled={goalBusy}
+        onChange={(e) => { setGoalText(e.target.value); setGoalError(''); setGoalQuestion(null); }}
+        placeholder="Describe a goal: investigate the codebase, or implement a change"
+        style={{
+          width: '100%',
+          resize: 'vertical',
+          font: 'inherit',
+          fontSize: 12.5,
+          padding: '6px 8px',
+          border: '1px solid var(--line2)',
+          borderRadius: 6,
+          background: 'var(--surface2)',
+          color: 'var(--text)',
+        }}
+      />
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <button
+          type="button"
+          className="btn mini primary"
+          disabled={!goalText.trim() || goalBusy || (localMode && !goalConfirmLocal)}
+          onClick={() => { void submitGoalIntake(); }}
+        >
+          {goalBusy ? 'Classifying…' : 'New goal'}
+        </button>
+        {localMode ? (
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text2)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={goalConfirmLocal}
+              onChange={(e) => setGoalConfirmLocal(e.target.checked)}
+            />
+            Confirm local directory
+          </label>
+        ) : null}
+      </div>
+      {goalError ? (
+        <div role="alert" style={{ fontSize: 12.5, color: 'var(--red, #9F2F2D)' }}>⚠ {goalError}</div>
+      ) : null}
+      {goalQuestion ? (
+        <div
+          role="status"
+          style={{
+            fontSize: 12.5,
+            color: 'var(--text2)',
+            borderLeft: '2px solid var(--blue)',
+            paddingLeft: 8,
+          }}
+        >
+          <strong>{goalQuestion.intent === 'unclear' ? 'Clarify' : 'Question'}:</strong> {goalQuestion.question}
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const goalModalEl = (
+    <NewTaskModal
+      open={goalModalText !== null}
+      onClose={() => setGoalModalText(null)}
+      initialTitle={goalModalText ?? ''}
+      initialDescription={goalModalText ?? ''}
+    />
+  );
+
   if ((loading || defLoading) && !all.length) {
     return (
       <div className="kanban-wrap" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
@@ -116,9 +256,13 @@ export function BoardView({ pid }: { pid: string }) {
 
   if (all.length === 0) {
     return (
+      <>
       <div className="kanban-wrap">
+        {goalPanel}
         <div className="kempty">No cards yet</div>
       </div>
+      {goalModalEl}
+      </>
     );
   }
 
@@ -127,6 +271,7 @@ export function BoardView({ pid }: { pid: string }) {
   return (
     <>
     <div className="kanban-wrap">
+      {goalPanel}
       {milestones.length > 0 ? (
         <div className="kbar" role="tablist" aria-label="Filter by milestone">
           <span className="kbar-label">Milestone</span>
@@ -243,6 +388,7 @@ export function BoardView({ pid }: { pid: string }) {
       cardId={retryTarget}
       onClose={() => setRetryTarget(null)}
     />
+    {goalModalEl}
     </>
   );
 }

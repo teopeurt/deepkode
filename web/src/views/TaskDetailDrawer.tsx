@@ -563,7 +563,7 @@ export function TaskDetailDrawer({ pid, cardId }: { pid: string; cardId: string 
           ) : wfPaneLoading ? (
             <div style={{ color: 'var(--text3)', marginTop: 4 }} role="status">Loading workflow run…</div>
           ) : (
-            <div style={{ color: 'var(--text3)', marginTop: 4 }}>No branch tasks yet (triage → assess → plan run first).</div>
+            <div style={{ color: 'var(--text3)', marginTop: 4 }}>No branch tasks yet.</div>
           )}
         </div>
       ) : null}
