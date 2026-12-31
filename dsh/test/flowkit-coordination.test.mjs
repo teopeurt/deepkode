@@ -126,7 +126,7 @@ test('coordination template defaults normalize and compile to the portable defin
     assert.deepEqual(normalized.activities[key], expected)
     assert.ok(normalized.activities[key].prompt.includes('{{memoryBlock}}'))
   }
-  assert.equal(normalized.activities.coordinate_step.maxTaskSteps, 4)
+  assert.equal(normalized.activities.coordinate_step.maxTaskSteps, 8)
   assert.deepEqual(normalized.rules.routeCoordPlan, DEFAULT_COORD_RULES.routeCoordPlan)
   assert.deepEqual(normalized.rules.routeCoordStep, DEFAULT_COORD_RULES.routeCoordStep)
   assert.deepEqual(normalized.rules.routeCoordSynth, DEFAULT_COORD_RULES.routeCoordSynth)
@@ -561,6 +561,77 @@ test('coordinate_step runs tasks in dependency order with labelled handoff and p
   }
 })
 
+test('coordinate_step rejects an identical repeated tool call with one corrective re-ask, then accepts finish', async () => {
+  const h = makeCoordinationHarness({
+    workspaceFiles: { 'notes.txt': 'invoice total is 120 needle\n' },
+    replies: [
+      { action: 'tool', tool: { name: 'read_workspace_text', args: { path: 'notes.txt' } } },
+      { action: 'tool', tool: { name: 'read_workspace_text', args: { path: 'notes.txt' } } },
+      { action: 'finish', answer: { text: 't1 finished from the recorded observation', evidence: [{ path: 'notes.txt', line: 1 }] } },
+    ],
+  })
+  try {
+    seedRow(h.storage, 'run-coord-1', 'coordinator_plan:1', {
+      output: { plan: { decision: 'dispatch', plan: samplePlan() } },
+    })
+
+    const step1 = await h.activities['kernel.system_step']({
+      context: h.context(),
+      input: { ref: 'coordinate_step', entry_epoch: 0 },
+    })
+    assert.equal(step1.ok, true, step1.error)
+    assert.equal(h.calls.length, 1)
+    assert.match(step1.output.coordinate.observation, /invoice total is 120/)
+
+    const step2 = await h.activities['kernel.system_step']({
+      context: h.context(),
+      input: { ref: 'coordinate_step', entry_epoch: 1 },
+    })
+    assert.equal(step2.ok, true, step2.error)
+    assert.equal(h.calls.length, 3)
+    assert.match(h.calls[2].prompt, /The previous reply was rejected: you already ran read_workspace_text with the same arguments/)
+    assert.match(h.calls[2].prompt, /finish/)
+    assert.equal(step2.output.coordinate.decision, 'continue')
+    assert.equal(step2.output.coordinate.taskResult.taskId, 't1')
+    assert.equal(step2.output.coordinate.taskResult.answer.text, 't1 finished from the recorded observation')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('coordinate_step repeated identical tool call after the re-ask is a non-retryable error', async () => {
+  const h = makeCoordinationHarness({
+    workspaceFiles: { 'notes.txt': 'invoice total is 120 needle\n' },
+    replies: [
+      { action: 'tool', tool: { name: 'read_workspace_text', args: { path: 'notes.txt' } } },
+      { action: 'tool', tool: { name: 'read_workspace_text', args: { path: 'notes.txt' } } },
+      { action: 'tool', tool: { name: 'read_workspace_text', args: { path: 'notes.txt' } } },
+    ],
+  })
+  try {
+    seedRow(h.storage, 'run-coord-1', 'coordinator_plan:1', {
+      output: { plan: { decision: 'dispatch', plan: samplePlan() } },
+    })
+
+    const step1 = await h.activities['kernel.system_step']({
+      context: h.context(),
+      input: { ref: 'coordinate_step', entry_epoch: 0 },
+    })
+    assert.equal(step1.ok, true, step1.error)
+
+    const step2 = await h.activities['kernel.system_step']({
+      context: h.context(),
+      input: { ref: 'coordinate_step', entry_epoch: 1 },
+    })
+    assert.equal(step2.ok, false)
+    assert.match(String(step2.error), /you already ran read_workspace_text with the same arguments/)
+    assert.equal(step2.retryable, false)
+    assert.equal(h.calls.length, 3)
+  } finally {
+    h.cleanup()
+  }
+})
+
 test('coordinate_step role fence: reviewer requesting list_workspace is denied with re-ask then non-retryable error', async () => {
   const plan = {
     tasks: [{ id: 't1', role: 'reviewer', goal: 'Review notes', dependsOn: [] }],
@@ -619,6 +690,7 @@ test('coordinate_step reasoner has no tools; a tool request is rejected and fini
 test('coordinate_step shared maxSteps and maxModelCalls budgets fail explicitly without further model calls', async () => {
   const plan = { tasks: [{ id: 't1', role: 'researcher', goal: 'Read', dependsOn: [] }] }
   const toolReply = { action: 'tool', tool: { name: 'read_workspace_text', args: { path: 'a.txt' } } }
+  const listReply = { action: 'tool', tool: { name: 'list_workspace', args: {} } }
 
   const stepsTemplate = coordinateTemplate((d) => {
     d.budget.maxSteps = 2
@@ -627,7 +699,7 @@ test('coordinate_step shared maxSteps and maxModelCalls budgets fail explicitly 
   const hs = makeCoordinationHarness({
     storedTemplate: stepsTemplate,
     workspaceFiles: { 'a.txt': 'hi\n' },
-    replies: [toolReply, toolReply],
+    replies: [toolReply, listReply],
   })
   try {
     seedRow(hs.storage, 'run-coord-1', 'coordinator_plan:1', {
@@ -655,7 +727,7 @@ test('coordinate_step shared maxSteps and maxModelCalls budgets fail explicitly 
   const hc = makeCoordinationHarness({
     storedTemplate: callsTemplate,
     workspaceFiles: { 'a.txt': 'hi\n' },
-    replies: [toolReply, toolReply],
+    replies: [toolReply, listReply],
   })
   try {
     seedRow(hc.storage, 'run-coord-1', 'coordinator_plan:1', {
@@ -680,11 +752,12 @@ test('coordinate_step shared maxSteps and maxModelCalls budgets fail explicitly 
 test('coordinate_step per-task maxTaskSteps budget fails explicitly and no ready task fails explicitly', async () => {
   const plan = { tasks: [{ id: 't1', role: 'researcher', goal: 'Read', dependsOn: [] }] }
   const toolReply = { action: 'tool', tool: { name: 'read_workspace_text', args: { path: 'a.txt' } } }
+  const listReply = { action: 'tool', tool: { name: 'list_workspace', args: {} } }
   const template = coordinateTemplate((d) => { d.activities.coordinate_step.maxTaskSteps = 2 })
   const h = makeCoordinationHarness({
     storedTemplate: template,
     workspaceFiles: { 'a.txt': 'hi\n' },
-    replies: [toolReply, toolReply],
+    replies: [toolReply, listReply],
   })
   try {
     seedRow(h.storage, 'run-coord-1', 'coordinator_plan:1', {
@@ -1026,7 +1099,7 @@ test('startCoordination pins the coordination template, portable definition, car
     assert.equal(context.workflowTemplate.id, COORD_DEFINITION_ID)
     assert.equal(context.workflowTemplate.initialStage, 'plan')
     assert.equal(context.workflowTemplate.budget.maxTasks, 4)
-    assert.equal(context.workflowTemplate.activities.coordinate_step.maxTaskSteps, 4)
+    assert.equal(context.workflowTemplate.activities.coordinate_step.maxTaskSteps, 8)
     assert.deepEqual(context.workflowTemplate.roles, DEFAULT_COORD_ROLES)
     assert.equal(context.workflowTemplate.rules.routeCoordStep.type, 'route')
     assert.equal(context.organizationId, 'p-1')

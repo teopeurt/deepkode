@@ -182,6 +182,30 @@ export function validateCoordinateStepReply(reply, { role = 'reasoner', allowedT
   return { action: 'finish', answer: { text: reply.answer.text, evidence } }
 }
 
+/** Stable identity for one specialist tool call (sorted-key JSON) — detects repeats. */
+function canonicalToolCallKey(tool) {
+  const canonical = (value) => {
+    if (Array.isArray(value)) return value.map(canonical)
+    if (isPlainObject(value)) {
+      const out = {}
+      for (const key of Object.keys(value).sort()) out[key] = canonical(value[key])
+      return out
+    }
+    return value
+  }
+  return JSON.stringify({
+    name: typeof tool?.name === 'string' ? tool.name : '',
+    args: canonical(tool?.args ?? {}),
+  })
+}
+
+/** Recover the executed tool call ({name, args}) recorded on a coordinate_step row, if any. */
+function rowToolCall(row) {
+  if (isPlainObject(row?.state?.tool)) return row.state.tool
+  if (isPlainObject(row?.tool)) return row.tool
+  return null
+}
+
 /** Strict coordinator_synth reply validation: finish(answer) or fail(reason). */
 export function validateCoordinatorSynthReply(reply) {
   const fail = (message) => replyInvalidFor('coordinator_synth', message)
@@ -910,6 +934,14 @@ export function createCoordinationActivities(options = {}) {
       })
     }
 
+    const priorToolCalls = new Set(
+      taskRows
+        .filter((entry) => entry.taskId === nextTask.id)
+        .map((entry) => rowToolCall(entry.row))
+        .filter((tool) => tool !== null)
+        .map((tool) => canonicalToolCallKey(tool)),
+    )
+
     const subject = runContext?.subject ?? {}
     const project = runtime.projectFor(subject.projectId)
     const goal = goalFor(subject)
@@ -947,10 +979,18 @@ export function createCoordinationActivities(options = {}) {
       ref: 'coordinate_step',
       spec,
       prompt,
-      validateReply: (json) => validateCoordinateStepReply(json, {
-        role: nextTask.role,
-        allowedTools,
-      }),
+      validateReply: (json) => {
+        const reply = validateCoordinateStepReply(json, {
+          role: nextTask.role,
+          allowedTools,
+        })
+        if (reply.action === 'tool' && priorToolCalls.has(canonicalToolCallKey(reply.tool))) {
+          throw Object.assign(new Error(
+            `you already ran ${reply.tool.name} with the same arguments for task ${nextTask.id}; the result is in prior observations. Do not repeat an identical tool call — choose a different read-only call or return action "finish" with your cited answer`,
+          ), { code: 'COORD_DUPLICATE_TOOL_CALL' })
+        }
+        return reply
+      },
     })
     if (outcome.failed) return outcome.failed
     if (outcome.error) return outcome.error
