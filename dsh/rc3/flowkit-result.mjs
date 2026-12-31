@@ -12,8 +12,24 @@ export const MAX_RESULT_EVIDENCE = 64
 const MAX_EVIDENCE_PATH_CHARS = 300
 const MAX_EVIDENCE_QUOTE_CHARS = 300
 
-const STAGE_ORDER = { investigate: 0, triage: 1, assess: 2, execute: 3 }
-const PHASE_ORDER = { investigate: 0, plan: 1, branch_task: 2, synthesize: 3 }
+const STAGE_ORDER = { investigate: 0, triage: 1, assess: 2, execute: 3, propose: 4, apply: 5, verify: 6, repair: 7 }
+const PHASE_ORDER = { investigate: 0, plan: 1, branch_task: 2, synthesize: 3, propose: 4, apply: 5, verify: 6, repair: 7 }
+const IMPLEMENT_REFS = ['propose_change', 'repair_change', 'apply_change', 'verify_change']
+
+const implementRefBase = (ref) => {
+  for (const base of IMPLEMENT_REFS) {
+    if (ref === base || ref.startsWith(`${base}:`) || ref.startsWith(`${base}#`)) return base
+  }
+  return null
+}
+
+const implementRefIndex = (ref) => {
+  for (const base of IMPLEMENT_REFS) {
+    const match = new RegExp(`^${base}(?::|#)(\\d+)$`).exec(String(ref))
+    if (match) return Number(match[1])
+  }
+  return null
+}
 
 const stripControl = (value) => {
   if (typeof value !== 'string') return ''
@@ -149,6 +165,87 @@ const stepFromRow = (row) => {
     }
   }
 
+  if (handler === 'kernel.system_step' && implementRefBase(ref)) {
+    const base = implementRefBase(ref)
+    const refMatch = implementRefIndex(ref)
+    const stateStep = Number(state.step)
+    const stepOrder = refMatch ?? (Number.isInteger(stateStep) && stateStep > 0 ? stateStep : null)
+    if (base === 'propose_change') {
+      const propose = isPlainObject(output.propose) ? output.propose : null
+      if (!propose) return null
+      let raw = ''
+      if (propose.decision === 'tool' && typeof propose.observation === 'string' && propose.observation.trim()) {
+        raw = formatInvestigateObservation(propose.observation)
+      } else if (propose.decision === 'propose' && isPlainObject(propose.proposal)) {
+        const summary = stripControl(propose.proposal.summary)
+        const count = Array.isArray(propose.proposal.files) ? propose.proposal.files.length : 0
+        raw = summary ? `Proposed change (${count} file${count === 1 ? '' : 's'}): ${summary}` : `Proposed change (${count} files).`
+      } else if (propose.decision === 'ask' && typeof propose.question === 'string' && propose.question.trim()) {
+        raw = `Asked: ${propose.question}`
+      } else if (propose.decision === 'fail' && typeof propose.reason === 'string' && propose.reason.trim()) {
+        raw = `Failed: ${propose.reason}`
+      }
+      if (!raw) return null
+      const { text, truncated } = boundText(raw)
+      if (!text) return null
+      return {
+        stage: 'propose', phase: 'propose', activity: 'propose_change', sessionId, text, truncated,
+        key: row.key, stepOrder: Number.isInteger(stepOrder) ? stepOrder : null,
+      }
+    }
+    if (base === 'repair_change') {
+      const repair = isPlainObject(output.repair) ? output.repair : null
+      if (!repair) return null
+      let raw = ''
+      if (repair.decision === 'repaired' && isPlainObject(repair.proposal)) {
+        raw = `Revised proposal: ${stripControl(repair.proposal.summary)}`
+      } else if (repair.decision === 'give_up') {
+        raw = `Repair gave up: ${stripControl(repair.reason) || 'no reason recorded'}`
+      }
+      if (!raw) return null
+      const { text, truncated } = boundText(raw)
+      if (!text) return null
+      return {
+        stage: 'repair', phase: 'repair', activity: 'repair_change', sessionId, text, truncated,
+        key: row.key, stepOrder: Number.isInteger(stepOrder) ? stepOrder : null,
+      }
+    }
+    if (base === 'apply_change') {
+      const apply = isPlainObject(output.apply) ? output.apply : null
+      if (!apply) return null
+      let raw = ''
+      if (apply.status === 'applied') {
+        const files = Array.isArray(apply.files) ? apply.files : []
+        const paths = files.map((file) => stripControl(file?.path)).filter(Boolean)
+        raw = `Applied ${files.length} file${files.length === 1 ? '' : 's'} in sandbox${paths.length ? `: ${paths.join(', ')}` : ''}`
+      } else if (apply.status === 'refused') {
+        raw = `Apply refused: ${stripControl(apply.reason) || 'no reason recorded'}`
+      }
+      if (!raw) return null
+      const { text, truncated } = boundText(raw)
+      if (!text) return null
+      return {
+        stage: 'apply', phase: 'apply', activity: 'apply_change', sessionId, text, truncated,
+        key: row.key, stepOrder: Number.isInteger(stepOrder) ? stepOrder : null,
+      }
+    }
+    if (base === 'verify_change') {
+      const verify = isPlainObject(output.verify) ? output.verify : null
+      if (!verify) return null
+      const exitCode = Number.isFinite(Number(verify.exitCode)) ? Number(verify.exitCode) : 1
+      const tail = stripControl(verify.tail)
+      const raw = verify.passed === true
+        ? `Verification passed (exit code ${exitCode}).${tail ? ` ${tail}` : ''}`
+        : `Verification failed (exit code ${exitCode}).${tail ? ` ${tail}` : ''}`
+      const { text, truncated } = boundText(raw)
+      if (!text) return null
+      return {
+        stage: 'verify', phase: 'verify', activity: 'verify_change', sessionId, text, truncated,
+        key: row.key, stepOrder: Number.isInteger(stepOrder) ? stepOrder : null,
+      }
+    }
+  }
+
   if (handler === 'kernel.system_step' && ref === 'triage') {
     const { text, truncated } = boundText(output.triage?.summary)
     if (!text) return null
@@ -230,6 +327,129 @@ const evidenceFromRow = (row, finalInvestigateKey = null) => {
       : null
   if (!Array.isArray(raw)) return []
   return raw.filter((item) => typeof item === 'string').map((item) => stripControl(item)).filter(Boolean)
+}
+
+const buildImplementResult = (rows) => {
+  let implementSeen = false
+  let proposal = null
+  let proposalIndex = -1
+  let proposalOrder = -1
+  let verification = null
+  let verificationIndex = -1
+  let verificationOrder = -1
+  let apply = null
+  let applyIndex = -1
+  let applyOrder = -1
+  let lastApproval = null
+  let lastApprovalRevision = -1
+  const approvalRows = []
+  let order = 0
+
+  for (const row of rows) {
+    if (row.handler === 'host.approval' || row.handler === 'host.effect') {
+      implementSeen = true
+      if (row.handler === 'host.approval') {
+        const revision = /^\d+$/.test(String(row.ref)) ? Number(row.ref) : 0
+        if (revision >= lastApprovalRevision) {
+          lastApproval = row
+          lastApprovalRevision = revision
+        }
+        if (isPlainObject(row.state)) approvalRows.push({ revision, state: row.state })
+      }
+      continue
+    }
+    if (row.handler !== 'kernel.system_step') continue
+    const base = implementRefBase(row.ref)
+    if (!base) continue
+    implementSeen = true
+    const output = isPlainObject(row.state.output) ? row.state.output : null
+    if (!output) continue
+    const index = implementRefIndex(row.ref)
+    const current = order++
+    if (base === 'propose_change') {
+      const propose = isPlainObject(output.propose) ? output.propose : null
+      if (propose?.decision === 'propose' && isPlainObject(propose.proposal)) {
+        if (index > proposalIndex || (index === proposalIndex && current > proposalOrder)) {
+          proposal = propose.proposal
+          proposalIndex = index
+          proposalOrder = current
+        }
+      }
+    } else if (base === 'repair_change') {
+      const repair = isPlainObject(output.repair) ? output.repair : null
+      if (repair?.decision === 'repaired' && isPlainObject(repair.proposal) && (index >= proposalIndex || proposal === null)) {
+        proposal = repair.proposal
+        proposalIndex = index
+        proposalOrder = current
+      }
+    } else if (base === 'apply_change') {
+      const value = isPlainObject(output.apply) ? output.apply : null
+      if (value && (index > applyIndex || (index === applyIndex && current > applyOrder))) {
+        apply = value
+        applyIndex = index
+        applyOrder = current
+      }
+    } else if (base === 'verify_change') {
+      const value = isPlainObject(output.verify) ? output.verify : null
+      if (value && (index > verificationIndex || (index === verificationIndex && current > verificationOrder))) {
+        verification = value
+        verificationIndex = index
+        verificationOrder = current
+      }
+    }
+  }
+
+  if (!implementSeen) return null
+
+  let proposalResult = null
+  if (isPlainObject(proposal)) {
+    const digest = typeof proposal.digest === 'string' ? proposal.digest : ''
+    const scopeDigest = typeof proposal.scopeDigest === 'string' ? proposal.scopeDigest : ''
+    const files = Array.isArray(proposal.files)
+      ? proposal.files
+        .filter(isPlainObject)
+        .map((file) => ({
+          path: cleanText(file.path, MAX_EVIDENCE_PATH_CHARS),
+          kind: cleanText(file.kind, 20),
+        }))
+        .filter((file) => file.path && file.kind)
+      : []
+    const matchingApproval = approvalRows
+      .filter((entry) => !entry.state.cleared
+        && (entry.state.proposalDigest ?? entry.state.proposal_digest) === digest)
+      .sort((a, b) => b.revision - a.revision)[0] ?? null
+    const rejectApproval = lastApproval?.state?.action === 'reject'
+    let status = 'proposed'
+    if (apply) status = apply.status === 'applied' ? 'applied' : 'refused'
+    else if (rejectApproval) status = 'rejected'
+    else if (matchingApproval) status = 'approved'
+    const expiresAtRaw = matchingApproval?.state?.expiresAt ?? matchingApproval?.state?.expires_at
+    const expiresAt = Number(expiresAtRaw)
+    const totalBytes = Number(proposal.totalBytes)
+    const showExpiry = matchingApproval && status !== 'rejected' && status !== 'proposed'
+    proposalResult = {
+      status,
+      summary: cleanText(proposal.summary, 2000),
+      digest,
+      scopeDigest,
+      files,
+      totalBytes: Number.isFinite(totalBytes) ? totalBytes : 0,
+      verifyCommand: 'node --test',
+      ...(showExpiry && Number.isFinite(expiresAt) ? { approvalExpiresAt: expiresAt } : {}),
+    }
+  }
+
+  let verificationResult = null
+  if (isPlainObject(verification)) {
+    verificationResult = {
+      passed: verification.passed === true,
+      exitCode: Number.isFinite(Number(verification.exitCode)) ? Number(verification.exitCode) : 1,
+      repairCount: Number.isFinite(Number(verification.repairCount)) ? Number(verification.repairCount) : 0,
+      tail: cleanText(verification.tail, MAX_RESULT_TEXT),
+    }
+  }
+
+  return { proposal: proposalResult, verification: verificationResult }
 }
 
 const parseRows = (activityRows) => {
@@ -318,5 +538,13 @@ export function workflowResult({ run, activityRows } = {}) {
     }
   }
 
-  return { summary, steps, evidence, truncated }
+  const implementResult = buildImplementResult(rows)
+
+  return {
+    summary,
+    steps,
+    evidence,
+    truncated,
+    ...(implementResult ? { proposal: implementResult.proposal, verification: implementResult.verification } : {}),
+  }
 }

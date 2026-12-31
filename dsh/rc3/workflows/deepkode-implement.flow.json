@@ -1,0 +1,74 @@
+{
+  "id": "deepkode-implement",
+  "version": 1,
+  "roles": ["system"],
+  "initialStage": "propose",
+  "initialStatus": "pending",
+  "stages": {
+    "propose": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "propose_change"},
+        {"kind": "rule", "ref": "routeProposeChange"}
+      ],
+      "actions": {
+        "continue": {"to": "propose", "kind": "system"},
+        "propose": {"to": "awaiting_approval", "kind": "system"},
+        "ask": {"to": "awaiting_owner", "kind": "system"},
+        "fail": {"to": "failed", "kind": "system"}
+      }
+    },
+    "awaiting_owner": {
+      "steady": true,
+      "pendingRole": "owner",
+      "actions": {
+        "clarify": {"to": "propose", "kind": "human"},
+        "stop": {"to": "failed", "kind": "human"}
+      }
+    },
+    "awaiting_approval": {
+      "steady": true,
+      "pendingRole": "owner",
+      "actions": {
+        "approve": {"to": "apply", "kind": "human"},
+        "reject": {"to": "failed", "kind": "human"}
+      }
+    },
+    "apply": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "apply_change"},
+        {"kind": "rule", "ref": "routeApplyChange"}
+      ],
+      "actions": {
+        "applied": {"to": "verify", "kind": "system"},
+        "fail": {"to": "failed", "kind": "system"}
+      }
+    },
+    "verify": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "verify_change"},
+        {"kind": "rule", "ref": "routeVerifyChange"}
+      ],
+      "actions": {
+        "pass": {"to": "done", "kind": "system"},
+        "repair": {"to": "repair", "kind": "system"},
+        "fail": {"to": "failed", "kind": "system"}
+      }
+    },
+    "repair": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "repair_change"},
+        {"kind": "rule", "ref": "routeRepairChange"}
+      ],
+      "actions": {
+        "repaired": {"to": "awaiting_approval", "kind": "system"},
+        "give_up": {"to": "failed", "kind": "system"}
+      }
+    },
+    "done": {"final": true},
+    "failed": {"final": true}
+  }
+}

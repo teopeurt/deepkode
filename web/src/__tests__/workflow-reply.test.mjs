@@ -2,7 +2,7 @@
 // Run: cd web && mise exec -- node --test src/__tests__/workflow-reply.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildWorkflowReplyRequest } from '../views/workflowDetail.mjs';
+import { buildWorkflowReplyRequest, approveProposalRequest } from '../views/workflowDetail.mjs';
 
 function stubFetch(status, body) {
   const calls = [];
@@ -107,6 +107,75 @@ test('buildWorkflowReplyRequest rejects incomplete or non-decimal inputs', () =>
   assert.throws(() => buildWorkflowReplyRequest({ ...base, expectedRevision: '1.5' }), /expectedRevision/);
   assert.throws(() => buildWorkflowReplyRequest({ ...base, expectedRevision: '' }), /expectedRevision/);
   assert.throws(() => buildWorkflowReplyRequest(null), /requires/);
+});
+
+test('buildWorkflowReplyRequest includes proposal_digest only for approve with a valid 64-hex digest', () => {
+  const digest = 'f'.repeat(64);
+  const base = {
+    action: 'approve',
+    operationId: 'op-approve',
+    expectedRevision: '7',
+    waitId: 'wait-approval',
+  };
+  const body = buildWorkflowReplyRequest({ ...base, proposalDigest: digest });
+  assert.deepEqual(body, {
+    action: 'approve',
+    operationId: 'op-approve',
+    expectedRevision: '7',
+    waitId: 'wait-approval',
+    proposal_digest: digest,
+    confirm_local: true,
+  });
+
+  const rejected = buildWorkflowReplyRequest({ ...base, action: 'reject', proposalDigest: digest });
+  assert.equal(Object.prototype.hasOwnProperty.call(rejected, 'proposal_digest'), false);
+  assert.deepEqual(rejected, {
+    action: 'reject',
+    operationId: 'op-approve',
+    expectedRevision: '7',
+    waitId: 'wait-approval',
+    confirm_local: true,
+  });
+
+  for (const proposalDigest of [undefined, null, '', '   ']) {
+    const omitted = buildWorkflowReplyRequest({ ...base, proposalDigest });
+    assert.equal(Object.prototype.hasOwnProperty.call(omitted, 'proposal_digest'), false);
+  }
+
+  for (const proposalDigest of ['abc', 'g'.repeat(64), 'a'.repeat(63), 'a'.repeat(65), 42, {}]) {
+    assert.throws(() => buildWorkflowReplyRequest({ ...base, proposalDigest }), /proposalDigest|proposal_digest/);
+  }
+});
+
+test('approveProposalRequest builds an approve body requiring a valid proposal digest', () => {
+  const digest = '1'.repeat(64);
+  const body = approveProposalRequest({
+    operationId: 'op-approve',
+    expectedRevision: '7',
+    waitId: 'wait-approval',
+    proposalDigest: digest,
+    note: '  Looks good  ',
+  });
+  assert.deepEqual(body, {
+    action: 'approve',
+    operationId: 'op-approve',
+    expectedRevision: '7',
+    waitId: 'wait-approval',
+    note: 'Looks good',
+    proposal_digest: digest,
+    confirm_local: true,
+  });
+  assert.throws(() => approveProposalRequest({
+    operationId: 'op-approve',
+    expectedRevision: '7',
+    waitId: 'wait-approval',
+    proposalDigest: 'short',
+  }), /proposalDigest|proposal_digest/);
+  assert.throws(() => approveProposalRequest({
+    operationId: 'op-approve',
+    expectedRevision: '7',
+    waitId: 'wait-approval',
+  }), /proposalDigest|proposal_digest/);
 });
 
 test('updateWorkflowRequest POSTs /api/workflows/:runId/update with the reply body', async () => {

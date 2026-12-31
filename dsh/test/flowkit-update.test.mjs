@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Storage } from '../deepkode-storage.js';
 import { createFlowkitService } from '../rc3/deepkode-flowkit.js';
+import { normalizeImplementTemplate, validateProposal } from '../rc3/flowkit-implement-template.js';
 import { apply as applyApi } from '../rc3/deepkode-api.js';
 
 const HUMAN_TEMPLATE = {
@@ -125,7 +126,7 @@ const fakeActivities = () => ({
   'kernel.rule': async () => ({ ok: true, output: { action: null } }),
 });
 
-function makeFixture({ config = {}, client, busy = null, run = waitingRun(), context } = {}) {
+function makeFixture({ config = {}, client, busy = null, run = waitingRun(), context, now } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'flowkit-update-'));
   const storage = new Storage(join(dir, 'test.db'));
   storage.upsertProject('p-1', 'P1', join(tmpdir(), 'fk-proj'), '{}');
@@ -162,6 +163,7 @@ function makeFixture({ config = {}, client, busy = null, run = waitingRun(), con
     activities: fakeActivities(),
     createBridge: () => ({ async start() {}, async stop() {}, address() { return ''; } }),
     pollDelayMs: 1,
+    ...(now !== undefined ? { now } : {}),
   });
   return {
     dir, storage, board, tasks, flowkit,
@@ -866,5 +868,173 @@ test('HTTP update returns 503 when FlowKit is unavailable and maps local failure
     assert.equal(client.calls.updateKernel.length, 0);
   } finally {
     await local.cleanup();
+  }
+});
+
+// ---------- Phase 3: implement approval binding ----------
+
+const IMPLEMENT_TEMPLATE = normalizeImplementTemplate({})
+const implementProposal = validateProposal({
+  summary: 'Add greeting module',
+  files: [{ path: 'src/greet.js', kind: 'create', content: 'export const greet = () => "hi"\n' }],
+})
+
+function implementFixture({ client, now } = {}) {
+  return makeFixture({
+    client,
+    now,
+    run: waitingRun({ stage: 'awaiting_approval' }),
+    context: {
+      projectId: 'p-1', cardId: 'c-1', organizationId: 'p-1',
+      workflowTemplate: IMPLEMENT_TEMPLATE,
+    },
+  })
+}
+
+function seedProposalRow(storage, runId, proposal) {
+  storage.upsertWorkflowActivityState({
+    run_id: runId,
+    operation_key: `${runId}:kernel.system_step:propose_change:1`,
+    state_json: JSON.stringify({ step: 1, output: { propose: { decision: 'propose', proposal } } }),
+  });
+}
+
+test('implement approve requires the current proposal_digest and records a bound approval row before Update', async () => {
+  const client = fakeClient({
+    status: [{ run: waitingRun({ stage: 'awaiting_approval' }) }],
+    updateKernel: [{ run: { status: 'Running', stage: 'apply', revision: 4 } }],
+  });
+  const fixture = implementFixture({ client, now: () => 1_000_000 });
+  try {
+    seedProposalRow(fixture.storage, 'wf-wait', implementProposal);
+    const waitId = await waitIdFor(fixture.flowkit);
+
+    for (const proposalDigest of [undefined, '0'.repeat(64), 'not-64-hex']) {
+      await assert.rejects(
+        () => fixture.flowkit.updateWorkflow('wf-wait', {
+          operationId: 'op-mismatch', expectedRevision: '3', action: 'approve',
+          confirmLocal: false, waitId,
+          ...(proposalDigest !== undefined ? { proposalDigest } : {}),
+        }),
+        (error) => error.code === 'APPROVAL_PROPOSAL_MISMATCH',
+      );
+    }
+    assert.equal(client.calls.updateKernel.length, 0, 'mismatched approval never forwards to the executor');
+    assert.equal(
+      fixture.storage.getWorkflowActivityState('wf-wait', 'wf-wait:host.approval:3'),
+      undefined,
+    );
+
+    const updated = await fixture.flowkit.updateWorkflow('wf-wait', {
+      operationId: 'op-approve', expectedRevision: '3', action: 'approve',
+      confirmLocal: false, waitId, proposalDigest: implementProposal.digest,
+    });
+    assert.equal(updated.run_id, 'wf-wait');
+    assert.equal(client.calls.updateKernel.length, 1);
+    assert.equal(Object.prototype.hasOwnProperty.call(client.calls.updateKernel[0], 'proposalDigest'), false);
+
+    const row = fixture.storage.getWorkflowActivityState('wf-wait', 'wf-wait:host.approval:3');
+    assert.ok(row, 'host approval row recorded');
+    assert.deepEqual(JSON.parse(row.state_json), {
+      actor: 'owner',
+      operationId: 'op-approve',
+      proposalDigest: implementProposal.digest,
+      scopeDigest: implementProposal.scopeDigest,
+      revision: '3',
+      expiresAt: 1_000_000 + 600 * 1000,
+    });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('implement approval row is cleared when the Update RPC fails', async () => {
+  const client = fakeClient({
+    status: [{ run: waitingRun({ stage: 'awaiting_approval' }) }],
+    updateKernel: [() => { throw Object.assign(new Error('executor down'), { code: 14 }); }],
+  });
+  const fixture = implementFixture({ client });
+  try {
+    seedProposalRow(fixture.storage, 'wf-wait', implementProposal);
+    const waitId = await waitIdFor(fixture.flowkit);
+    await assert.rejects(
+      () => fixture.flowkit.updateWorkflow('wf-wait', {
+        operationId: 'op-fail', expectedRevision: '3', action: 'approve',
+        confirmLocal: false, waitId, proposalDigest: implementProposal.digest,
+      }),
+      (error) => error.code === 'FLOWKIT_UNAVAILABLE',
+    );
+    const row = fixture.storage.getWorkflowActivityState('wf-wait', 'wf-wait:host.approval:3');
+    const state = JSON.parse(row.state_json);
+    assert.equal(state.cleared, true);
+    assert.equal(state.proposalDigest, undefined);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('implement reject needs no digest and records only the reject action', async () => {
+  const client = fakeClient({
+    status: [{ run: waitingRun({ stage: 'awaiting_approval' }) }],
+    updateKernel: [{ run: { status: 'Completed', stage: 'failed', revision: 4 } }],
+  });
+  const fixture = implementFixture({ client });
+  try {
+    seedProposalRow(fixture.storage, 'wf-wait', implementProposal);
+    const waitId = await waitIdFor(fixture.flowkit);
+    const updated = await fixture.flowkit.updateWorkflow('wf-wait', {
+      operationId: 'op-reject', expectedRevision: '3', action: 'reject',
+      confirmLocal: false, waitId,
+    });
+    assert.equal(updated.run_id, 'wf-wait');
+    assert.equal(client.calls.updateKernel.length, 1);
+    const row = fixture.storage.getWorkflowActivityState('wf-wait', 'wf-wait:host.approval:3');
+    assert.deepEqual(JSON.parse(row.state_json), { action: 'reject' });
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test('POST update accepts proposal_digest and maps APPROVAL_PROPOSAL_MISMATCH to 409', async () => {
+  const client = fakeClient({
+    status: [{ run: waitingRun({ stage: 'awaiting_approval' }) }],
+    updateKernel: [{ run: { status: 'Running', stage: 'apply', revision: 4 } }],
+  });
+  const fixture = implementFixture({ client, now: () => 5_000 });
+  try {
+    seedProposalRow(fixture.storage, 'wf-wait', implementProposal);
+    const routes = bootApi(fixture);
+    const get = await callRoute(routes, 'GET', '/api/workflows/wf-wait');
+    assert.equal(get.status, 200);
+    assert.deepEqual(get.body.waitActions, ['approve', 'reject']);
+    const waitId = get.body.waitId;
+
+    const missing = await callRoute(routes, 'POST', '/api/workflows/wf-wait/update', {
+      action: 'approve', operationId: 'op-http-1', expectedRevision: '3',
+      waitId, confirm_local: false,
+    });
+    assert.equal(missing.status, 409);
+    assert.equal(missing.body.code, 'APPROVAL_PROPOSAL_MISMATCH');
+    assert.equal(client.calls.updateKernel.length, 0);
+
+    const wrong = await callRoute(routes, 'POST', '/api/workflows/wf-wait/update', {
+      action: 'approve', operationId: 'op-http-2', expectedRevision: '3',
+      waitId, confirm_local: false, proposal_digest: '1'.repeat(64),
+    });
+    assert.equal(wrong.status, 409);
+    assert.equal(wrong.body.code, 'APPROVAL_PROPOSAL_MISMATCH');
+    assert.equal(client.calls.updateKernel.length, 0);
+
+    const ok = await callRoute(routes, 'POST', '/api/workflows/wf-wait/update', {
+      action: 'approve', operationId: 'op-http-3', expectedRevision: '3',
+      waitId, confirm_local: false, proposal_digest: implementProposal.digest,
+    });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(ok.body.ok, true);
+    assert.equal(client.calls.updateKernel.length, 1);
+    const row = fixture.storage.getWorkflowActivityState('wf-wait', 'wf-wait:host.approval:3');
+    assert.equal(JSON.parse(row.state_json).proposalDigest, implementProposal.digest);
+  } finally {
+    await fixture.cleanup();
   }
 });

@@ -6,14 +6,22 @@
 // workflow runs use Retry rather than a comment composer.
 import { useMemo, useState } from 'react';
 import type { DrawerTab } from '../store/ui';
-import { updateWorkflow, WorkflowUpdateError, type WorkflowRunDetail, type WorkflowSummary, type WorkflowTask } from '../api/client';
+import { updateWorkflow, WorkflowUpdateError, type WorkflowProposal, type WorkflowRunDetail, type WorkflowSummary, type WorkflowTask, type WorkflowVerification } from '../api/client';
 import { Button } from '../components/Button';
 import { Markdown } from '../components/Markdown';
 // @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
-import { normalizeWorkflowDetail, outcomeLabel, outcomeReasonRepeatsSummary, outcomeTone, workflowBriefModel, workflowArtifactState, workflowMappedSessions, workflowReplyActions, workflowReplyPrompt } from './workflowDetail.mjs';
+import { normalizeWorkflowDetail, outcomeLabel, outcomeReasonRepeatsSummary, outcomeTone, workflowBriefModel, workflowArtifactState, workflowMappedSessions, workflowReplyActions, workflowReplyPrompt, workflowApprovalModel } from './workflowDetail.mjs';
 
 type NormalizedWorkflowDetail = NonNullable<WorkflowRunDetail['detail']>;
 type ArtifactState = 'loading' | 'error' | 'unavailable' | 'recorded' | 'reported' | 'none';
+
+interface ApprovalModel {
+  active: boolean;
+  proposal: WorkflowProposal | null;
+  verification: WorkflowVerification | null;
+  actions: string[];
+  canApprove: boolean;
+}
 
 interface WorkflowDetailPaneProps {
   tab: DrawerTab;
@@ -408,6 +416,8 @@ const replyErrorMessage = (error: unknown): string => {
         return error.detail || 'Confirm local workspace editing before replying.';
       case 'LOCAL_WORKSPACE_BUSY':
         return error.detail || 'The local project workspace is busy. Try again shortly.';
+      case 'APPROVAL_PROPOSAL_MISMATCH':
+        return error.detail || 'The proposal changed since it was shown. Refresh and review the latest proposal before approving.';
       case 'FLOWKIT_UNAVAILABLE':
         return error.detail || 'The FlowKit executor is unavailable.';
       default:
@@ -463,6 +473,8 @@ function ResultPane({
   const hasExplanation = Boolean(summary || steps.length > 0 || evidence.length > 0);
   const actions = workflowReplyActions(detail) as string[];
   const replyPrompt = workflowReplyPrompt(detail) as string;
+  const approval = workflowApprovalModel(detail) as ApprovalModel;
+  const approvalActive = approval.active;
   const waitId = typeof detail.waitId === 'string' ? detail.waitId : '';
   const revision = typeof detail.revision === 'string' ? detail.revision : '';
   const needsInput = outcome?.state === 'needs_input';
@@ -471,12 +483,17 @@ function ResultPane({
 
   const handleReply = async (action: string) => {
     if (!runId || busyAction) return;
+    const proposalDigest = approvalActive && action === 'approve'
+      ? (approval.proposal?.digest ?? null)
+      : null;
+    if (approvalActive && action === 'approve' && (!approval.canApprove || !proposalDigest)) return;
     setBusyAction(action);
     setReplyError(null);
     const trimmedNote = note.trim();
     try {
       await updateWorkflow(runId, {
         action,
+        ...(proposalDigest ? { proposalDigest } : {}),
         expectedRevision: revision,
         waitId,
         ...(trimmedNote.length > 0 ? { note: trimmedNote } : {}),
@@ -537,7 +554,20 @@ function ResultPane({
         </div>
       ) : null}
 
-      {needsInput ? (
+      {approvalActive ? (
+        <ApprovalSection
+          approval={approval}
+          online={online}
+          busyAction={busyAction}
+          note={note}
+          onNoteChange={setNote}
+          onAction={(action) => void handleReply(action)}
+        />
+      ) : null}
+
+      {approval.verification ? <VerificationSection verification={approval.verification} /> : null}
+
+      {needsInput && !approvalActive ? (
         <section className="wf-section wf-reply" aria-label="Workflow reply">
           <div className="wf-section-head">
             <span>Your reply</span>
@@ -664,6 +694,151 @@ function ResultPane({
         <div className="note">Workflow run detail was truncated — showing the bounded latest evidence only.</div>
       ) : null}
     </>
+  );
+}
+
+function approvalMinutesText(expiresAt: string | number | undefined): string {
+  if (typeof expiresAt === 'number' || typeof expiresAt === 'string') {
+    let ms = typeof expiresAt === 'number' ? expiresAt : Date.parse(expiresAt);
+    if (Number.isFinite(ms)) {
+      if (ms < 1e12) ms *= 1000;
+      const remaining = ms - Date.now();
+      if (remaining > 0) {
+        const minutes = Math.max(1, Math.round(remaining / 60000));
+        return `Approval valid for ${minutes} minutes after approval.`;
+      }
+    }
+  }
+  return 'Approval valid for 10 minutes after approval.';
+}
+
+function ApprovalSection({
+  approval,
+  online,
+  busyAction,
+  note,
+  onNoteChange,
+  onAction,
+}: {
+  approval: ApprovalModel;
+  online: boolean;
+  busyAction: string | null;
+  note: string;
+  onNoteChange: (value: string) => void;
+  onAction: (action: string) => void;
+}) {
+  const proposal = approval.proposal;
+  const scopeDigest = proposal?.scopeDigest ? proposal.scopeDigest.slice(0, 12) : '—';
+  return (
+    <section className="wf-section wf-approval" aria-label="Proposed change" data-wf-approval>
+      <div className="wf-section-head">
+        <span>Proposed change</span>
+        {proposal?.status ? <span className="tag">{proposal.status}</span> : null}
+      </div>
+      {proposal ? (
+        <>
+          {proposal.summary ? (
+            <div className="wf-result-summary"><Markdown text={proposal.summary} /></div>
+          ) : (
+            <div className="ph-empty">The proposal has no summary.</div>
+          )}
+          <dl className="wf-diagnostics wf-proposal-meta">
+            <div><dt>Scope digest</dt><dd><code title={proposal.scopeDigest || undefined}>{scopeDigest}</code></dd></div>
+            <div><dt>Verify command</dt><dd><code>{proposal.verifyCommand || '—'}</code></dd></div>
+            <div><dt>Total bytes</dt><dd>{proposal.totalBytes}</dd></div>
+          </dl>
+          <div className="wf-kicker">Proposed files ({proposal.files.length})</div>
+          {proposal.files.length === 0 ? (
+            <div className="ph-empty">The proposal lists no files.</div>
+          ) : (
+            <ul className="wf-artifacts wf-proposal-files" aria-label="Proposed files">
+              {proposal.files.map((file, index) => (
+                <li key={`${file.kind}-${file.path}-${index}`} className="wf-artifact">
+                  <span className={`tag wf-kind-${file.kind}`}>{file.kind}</span>
+                  <code>{file.path}</code>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="note">{approvalMinutesText(proposal.approvalExpiresAt)}</div>
+        </>
+      ) : (
+        <div className="ph-empty">Proposal details are not available for this approval wait.</div>
+      )}
+
+      <label className="wf-copy" htmlFor="wf-approval-note">
+        Note to include with your decision (optional)
+      </label>
+      <textarea
+        id="wf-approval-note"
+        className="wf-reply-note"
+        aria-label="Note to include with your decision (optional)"
+        data-reply-note
+        rows={3}
+        maxLength={4000}
+        value={note}
+        placeholder="Add optional context for the owner decision (max 4000 characters)"
+        onChange={(event) => onNoteChange(event.target.value)}
+        disabled={!online || busyAction !== null}
+      />
+      <div className="wf-reply-note-meta">{note.length}/4000</div>
+
+      {approval.actions.length > 0 ? (
+        <div className="wf-reply-actions">
+          {approval.actions.map((action) => {
+            const isApprove = action === 'approve';
+            const disabled = !online || busyAction !== null || (isApprove && !approval.canApprove);
+            return (
+              <Button
+                key={action}
+                mini
+                variant={isApprove ? 'primary' : 'plain'}
+                data-action={action}
+                onClick={() => onAction(action)}
+                disabled={disabled}
+              >
+                {busyAction === action ? `Sending ${action}…` : isApprove ? 'Approve' : action === 'reject' ? 'Reject' : action}
+              </Button>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="note">No approve/reject actions are available for this approval wait.</div>
+      )}
+      {approval.actions.includes('approve') && !approval.canApprove ? (
+        <div className="note">Approval requires a valid proposal digest; approve is disabled.</div>
+      ) : null}
+      {!online ? <div className="note">Approval controls are disabled while disconnected.</div> : null}
+    </section>
+  );
+}
+
+function VerificationSection({ verification }: { verification: WorkflowVerification }) {
+  const passed = verification.passed;
+  return (
+    <section
+      className="wf-section wf-verification"
+      aria-label="Verification"
+      data-verification-passed={passed ? 'true' : 'false'}
+    >
+      <div className="wf-section-head">
+        <span>Verification</span>
+        <span className={`wf-outcome-badge wf-tone-${passed ? 'ok' : 'bad'}`}>
+          {passed ? 'Passed' : 'Failed'}
+        </span>
+      </div>
+      <dl className="wf-diagnostics">
+        <div><dt>Exit code</dt><dd>{verification.exitCode}</dd></div>
+        <div><dt>Repair count</dt><dd>{verification.repairCount}</dd></div>
+      </dl>
+      {verification.tail ? (
+        <pre className="wf-verification-tail" aria-label="Verification output tail">
+          <code>{verification.tail}</code>
+        </pre>
+      ) : (
+        <div className="ph-empty">No verification output was recorded.</div>
+      )}
+    </section>
   );
 }
 
