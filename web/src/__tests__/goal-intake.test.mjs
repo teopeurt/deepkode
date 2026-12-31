@@ -2,7 +2,7 @@
 // Run: cd web && mise exec -- node --test src/__tests__/goal-intake.test.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildGoalRequest, interpretGoalResponse } from '../views/goalIntake.mjs';
+import { buildGoalRequest, interpretChangeResponse, interpretGoalResponse } from '../views/goalIntake.mjs';
 
 function stubFetch(status, body) {
   const calls = [];
@@ -136,4 +136,27 @@ test('submitGoalRequest error carries status, code and detail for inline handlin
       return true;
     },
   );
+});
+
+test('interpretChangeResponse maps /changes responses to UI actions', () => {
+  const started = interpretChangeResponse(202, { intent: 'implement', card_id: 'c-1', run_id: 'wf-1' });
+  assert.equal(started.mode, 'started');
+  assert.equal(started.cardId, 'c-1');
+  assert.equal(started.runId, 'wf-1');
+
+  const question = interpretChangeResponse(200, { intent: 'question', question: 'Which file?' });
+  assert.equal(question.mode, 'question');
+  assert.equal(question.question, 'Which file?');
+
+  const notImplementable = interpretChangeResponse(409, { code: 'GOAL_NOT_IMPLEMENTABLE', error: 'not a change' });
+  assert.equal(notImplementable.mode, 'error');
+  assert.equal(notImplementable.code, 'GOAL_NOT_IMPLEMENTABLE');
+  assert.match(notImplementable.error, /not an implementable change/);
+
+  const failed = interpretChangeResponse(503, { code: 'FLOWKIT_UNAVAILABLE', error: 'FlowKit unavailable' });
+  assert.equal(failed.mode, 'error');
+  assert.equal(failed.code, 'FLOWKIT_UNAVAILABLE');
+  assert.equal(failed.error, 'FlowKit unavailable');
+
+  assert.equal(interpretChangeResponse(202, { intent: 'implement' }).mode, 'error');
 });

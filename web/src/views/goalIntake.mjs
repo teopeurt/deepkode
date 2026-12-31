@@ -65,3 +65,47 @@ export function interpretGoalResponse(status, body) {
     error: detail,
   };
 }
+
+/** Map a /changes response (status, body) to a UI action. */
+export function interpretChangeResponse(status, body) {
+  const code = Number.isFinite(Number(status)) ? Number(status) : 0;
+  const payload = isObject(body) ? body : {};
+  const intent = typeof payload.intent === 'string' ? payload.intent : '';
+
+  if (code === 202 && intent === 'implement'
+    && typeof payload.card_id === 'string' && payload.card_id
+    && typeof payload.run_id === 'string' && payload.run_id) {
+    return {
+      mode: 'started',
+      intent: 'implement',
+      cardId: payload.card_id,
+      runId: payload.run_id,
+    };
+  }
+
+  if (code === 200 && (intent === 'question' || intent === 'unclear')) {
+    const question = typeof payload.question === 'string' ? payload.question.trim() : '';
+    if (question) return { mode: 'question', intent, question };
+  }
+
+  if (code === 409 && typeof payload.code === 'string' && payload.code === 'GOAL_NOT_IMPLEMENTABLE') {
+    return {
+      mode: 'error',
+      status: code,
+      code: 'GOAL_NOT_IMPLEMENTABLE',
+      error: 'This goal is not an implementable change — use New goal for an investigation.',
+    };
+  }
+
+  const detail = typeof payload.error === 'string' && payload.error
+    ? payload.error
+    : typeof payload.message === 'string' && payload.message
+      ? payload.message
+      : `Change request failed${code ? ` (${code})` : ''}`;
+  return {
+    mode: 'error',
+    status: code,
+    ...(typeof payload.code === 'string' && payload.code ? { code: payload.code } : {}),
+    error: detail,
+  };
+}

@@ -78,6 +78,44 @@ export async function submitGoalRequest(pid, input, { fetchImpl, base } = {}) {
   return parsed;
 }
 
+/**
+ * POST /api/projects/:pid/changes — start an approval-gated change run.
+ * Body {text, confirm_local?}; 202 {intent:'implement', card_id, run_id};
+ * 409 GOAL_NOT_IMPLEMENTABLE and 200 question responses surface typed
+ * status/code/detail for inline UI handling.
+ */
+export async function submitChangeRequest(pid, input, { fetchImpl, base } = {}) {
+  const body = {
+    text: input?.text,
+    ...(input?.confirm_local !== undefined ? { confirm_local: input.confirm_local === true } : {}),
+  };
+  const fetchFn = fetchImpl || fetch;
+  const res = await fetchFn(normalizeBase(base) + `/projects/${encodeURIComponent(pid)}/changes`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text().catch(() => '');
+  let parsed = {};
+  try {
+    parsed = text ? JSON.parse(text) : {};
+  } catch {
+    parsed = {};
+  }
+  if (!res.ok) {
+    const code = isObject(parsed) && typeof parsed.code === 'string' ? parsed.code : '';
+    const detail = isObject(parsed) && typeof parsed.error === 'string'
+      ? parsed.error
+      : (res.statusText || 'Request failed');
+    const err = new Error(`${res.status} ${detail}${code ? ` (${code})` : ''}`);
+    err.status = res.status;
+    err.code = code;
+    err.detail = detail;
+    throw err;
+  }
+  return parsed;
+}
+
 /** POST /api/projects/:pid/workflows — start a FlowKit workflow card → 202 {card_id,run_id}. */
 export function startWorkflowRequest(pid, input, { fetchImpl, base } = {}) {
   const body = {

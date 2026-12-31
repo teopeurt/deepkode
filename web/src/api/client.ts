@@ -106,7 +106,7 @@ export async function createCard(pid: string, input: CreateCardInput): Promise<{
 // The wire contract lives in workflow-client.mjs (dependency-free JS, exercised by
 // node --test with a stubbed fetch); these typed wrappers are the surface the UI imports.
 // @ts-expect-error workflow-client.mjs ships no type declarations (allowJs is off by design)
-import { startWorkflowRequest, submitGoalRequest, getWorkflowRequest, cancelWorkflowRequest, updateWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
+import { startWorkflowRequest, submitGoalRequest, submitChangeRequest, getWorkflowRequest, cancelWorkflowRequest, updateWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
 // @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
 import { buildWorkflowReplyRequest } from '../views/workflowDetail.mjs';
 
@@ -292,6 +292,16 @@ export type SubmitGoalResponse =
 /** Submit a natural-language goal; investigate starts a run, implement opens the requirement modal. */
 export async function submitGoal(pid: string, input: SubmitGoalInput): Promise<SubmitGoalResponse> {
   return (await submitGoalRequest(pid, input)) as SubmitGoalResponse;
+}
+
+/** Change-run start response (202 implement with card+run / 200 question|unclear). */
+export type SubmitChangeResponse =
+  | { intent: 'implement'; card_id: string; run_id: string }
+  | { intent: 'question' | 'unclear'; question: string };
+
+/** Start an approval-gated change run from a natural-language request. */
+export async function submitChange(pid: string, input: SubmitGoalInput): Promise<SubmitChangeResponse> {
+  return (await submitChangeRequest(pid, input)) as SubmitChangeResponse;
 }
 
 /** GET /api/workflows/:runId —— workflow run detail. */
