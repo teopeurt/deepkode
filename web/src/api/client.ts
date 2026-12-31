@@ -109,6 +109,8 @@ export async function createCard(pid: string, input: CreateCardInput): Promise<{
 import { startWorkflowRequest, submitGoalRequest, submitChangeRequest, getWorkflowRequest, cancelWorkflowRequest, updateWorkflowRequest, getWorkflowDefinitionRequest, saveWorkflowDefinitionRequest, resetWorkflowDefinitionRequest } from './workflow-client.mjs';
 // @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
 import { buildWorkflowReplyRequest } from '../views/workflowDetail.mjs';
+// @ts-expect-error memory-client.mjs ships no type declarations (allowJs is off by design)
+import { listMemoryRequest, createMemoryRequest, approveMemoryRequest, revokeMemoryRequest, rejectMemoryRequest, deleteMemoryRequest, correctMemoryRequest } from './memory-client.mjs';
 
 /** One branch/plan task row from a FlowKit run snapshot (tolerant: FlowKit owns the shape). */
 export interface WorkflowTask {
@@ -429,6 +431,111 @@ export function saveWorkflowDefinition(input: SaveWorkflowDefinitionInput): Prom
 /** DELETE /api/workflow-definition —— reset to the pinned Spec §4 default → envelope. */
 export function resetWorkflowDefinition(): Promise<WorkflowDefinitionEnvelope> {
   return resetWorkflowDefinitionRequest() as Promise<WorkflowDefinitionEnvelope>;
+}
+
+// ---------- Project memory (Phase 4; review + correction API) ----------
+
+export type MemoryKind = 'lesson' | 'fact' | 'procedure' | 'episode';
+export type MemoryStatus = 'candidate' | 'approved' | 'revoked' | 'deleted';
+
+export interface MemoryProvenance {
+  source?: string;
+  runId?: string;
+  cardId?: string;
+  step?: string;
+  actor?: string;
+  at?: number | null;
+  corrections?: unknown[];
+  [k: string]: unknown;
+}
+
+/** Project-scoped memory record returned by GET /api/projects/:pid/memory. */
+export interface MemoryRecord {
+  id: string;
+  projectId: string;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  status: MemoryStatus;
+  revision: number;
+  provenance: MemoryProvenance;
+  createdAt: number;
+  updatedAt: number;
+  reviewedBy?: string | null;
+  reviewedAt?: number | null;
+  expiresAt?: number | null;
+  note?: string | null;
+  expired?: boolean;
+}
+
+export interface CreateMemoryInput {
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  expires_at?: number | string | null;
+}
+
+export interface MemoryActionInput {
+  note?: string;
+}
+
+export interface CorrectMemoryInput {
+  title?: string;
+  content?: string;
+  note?: string;
+}
+
+interface MemoryListResponse {
+  records: MemoryRecord[];
+}
+
+interface MemoryRecordResponse {
+  record: MemoryRecord;
+}
+
+/** GET /api/projects/:pid/memory — review list (optional status filter). */
+export async function listMemory(
+  pid: string,
+  opts?: { status?: MemoryStatus },
+): Promise<MemoryRecord[]> {
+  const res = (await listMemoryRequest(pid, opts)) as MemoryListResponse;
+  return Array.isArray(res.records) ? res.records : [];
+}
+
+/** POST /api/projects/:pid/memory — create an owner-authored candidate record. */
+export async function createMemory(pid: string, input: CreateMemoryInput): Promise<MemoryRecord> {
+  const res = (await createMemoryRequest(pid, input)) as MemoryRecordResponse;
+  return res.record;
+}
+
+/** POST /api/memory/:id/approve — candidate → approved. */
+export async function approveMemory(id: string): Promise<MemoryRecord> {
+  const res = (await approveMemoryRequest(id)) as MemoryRecordResponse;
+  return res.record;
+}
+
+/** POST /api/memory/:id/revoke — approved → revoked (optional note). */
+export async function revokeMemory(id: string, input?: MemoryActionInput): Promise<MemoryRecord> {
+  const res = (await revokeMemoryRequest(id, input)) as MemoryRecordResponse;
+  return res.record;
+}
+
+/** POST /api/memory/:id/reject — candidate → revoked (optional note). */
+export async function rejectMemory(id: string, input?: MemoryActionInput): Promise<MemoryRecord> {
+  const res = (await rejectMemoryRequest(id, input)) as MemoryRecordResponse;
+  return res.record;
+}
+
+/** POST /api/memory/:id/delete — approved → deleted. */
+export async function deleteMemory(id: string): Promise<MemoryRecord> {
+  const res = (await deleteMemoryRequest(id)) as MemoryRecordResponse;
+  return res.record;
+}
+
+/** PATCH /api/memory/:id — inline title/content/note correction (revision++). */
+export async function correctMemory(id: string, input: CorrectMemoryInput): Promise<MemoryRecord> {
+  const res = (await correctMemoryRequest(id, input)) as MemoryRecordResponse;
+  return res.record;
 }
 
 /** POST /api/cards/:cardId/status —— mark status manually (state machine design: drag / manually mark done / failed / to-do) */

@@ -1,0 +1,45 @@
+{
+  "id": "deepkode-coordination",
+  "version": 1,
+  "roles": ["system"],
+  "initialStage": "plan",
+  "initialStatus": "pending",
+  "stages": {
+    "plan": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "coordinator_plan"},
+        {"kind": "rule", "ref": "routeCoordPlan"}
+      ],
+      "actions": {
+        "dispatch": {"to": "coordinate", "kind": "system"},
+        "fail": {"to": "failed", "kind": "system"}
+      }
+    },
+    "coordinate": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "coordinate_step"},
+        {"kind": "rule", "ref": "routeCoordStep"}
+      ],
+      "actions": {
+        "continue": {"to": "coordinate", "kind": "system"},
+        "synthesize": {"to": "synth", "kind": "system"},
+        "fail": {"to": "failed", "kind": "system"}
+      }
+    },
+    "synth": {
+      "steady": true,
+      "entry": [
+        {"kind": "system", "ref": "coordinator_synth"},
+        {"kind": "rule", "ref": "routeCoordSynth"}
+      ],
+      "actions": {
+        "finish": {"to": "done", "kind": "system"},
+        "fail": {"to": "failed", "kind": "system"}
+      }
+    },
+    "done": {"final": true},
+    "failed": {"final": true}
+  }
+}

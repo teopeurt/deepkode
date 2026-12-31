@@ -729,6 +729,109 @@ test('goalOutcome maps implement runs: approval wait, verified success, reject, 
   assert.match(failedTests.reason, /AssertionError: expected 2 got 1/);
 });
 
+test('goalOutcome maps coordination runs: synthesis success, explicit fail reasons and budget stops', () => {
+  const planRow = (decision, extra = {}) => row('wf-coord:kernel.system_step:coordinator_plan:1', {
+    output: { plan: { decision, plan: samplePlan(), ...extra } },
+    session_id: 'task-plan',
+  });
+  const stepRow = (index, coordinate) => row(`wf-coord:kernel.system_step:coordinate_step:${index}`, {
+    output: { coordinate },
+    session_id: `task-step-${index}`,
+  });
+  const synthRow = (decision, extra = {}) => row('wf-coord:kernel.system_step:coordinator_synth:1', {
+    output: { coordinator: { decision, ...extra } },
+    session_id: 'task-synth',
+  });
+  const samplePlan = () => ({
+    tasks: [
+      { id: 't1', role: 'researcher', goal: 'read notes', dependsOn: [] },
+      { id: 't2', role: 'reviewer', goal: 'review notes', dependsOn: ['t1'] },
+    ],
+  });
+  const answerText = 'The invoice total is 120 in notes.txt';
+  const done = goalOutcome({
+    status: 'Completed',
+    stage: 'done',
+    run: {
+      status: 'Completed',
+      stage: 'done',
+      projections: { kernelState: { events: transitionEvents([[1, 'synth', 'done', 'finish']]) } },
+    },
+    activityRows: [
+      planRow('dispatch'),
+      stepRow(1, { decision: 'continue', taskId: 't1', role: 'researcher', observation: 'read ok' }),
+      stepRow(2, { decision: 'synthesize', taskId: 't2', role: 'reviewer', taskResult: { taskId: 't2', answer: { text: 'reviewed' } } }),
+      synthRow('finish', { answer: { text: answerText, evidence: [{ path: 'notes.txt' }] } }),
+    ],
+  });
+  assert.deepEqual(done, {
+    state: 'succeeded',
+    reason: answerText,
+    source: 'coordination',
+    verified: 'none',
+  });
+
+  const planFail = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    run: { status: 'Completed', stage: 'failed' },
+    activityRows: [planRow('fail', { reason: 'Coordinator failed to produce a plan.' })],
+  });
+  assert.deepEqual(planFail, {
+    state: 'unsuccessful',
+    reason: 'Coordinator failed to produce a plan.',
+    source: 'coordination',
+    verified: 'none',
+  });
+
+  const budgetText = 'Coordination budget exhausted: 16 specialist steps (maxSteps 16)';
+  const budgetFail = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    run: { status: 'Completed', stage: 'failed' },
+    activityRows: [
+      planRow('dispatch'),
+      stepRow(1, { decision: 'fail', reason: budgetText, budgetExhausted: true }),
+    ],
+  });
+  assert.deepEqual(budgetFail, {
+    state: 'unsuccessful',
+    reason: budgetText,
+    source: 'coordination',
+    verified: 'none',
+  });
+
+  const synthFail = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    run: { status: 'Completed', stage: 'failed' },
+    activityRows: [
+      planRow('dispatch'),
+      synthRow('fail', { reason: 'results conflict' }),
+    ],
+  });
+  assert.deepEqual(synthFail, {
+    state: 'unsuccessful',
+    reason: 'results conflict',
+    source: 'coordination',
+    verified: 'none',
+  });
+
+  const generic = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    templateId: 'deepkode-coordination',
+    run: { status: 'Completed', stage: 'failed' },
+    activityRows: [],
+  });
+  assert.deepEqual(generic, {
+    state: 'unsuccessful',
+    reason: "Workflow ended at stage 'failed' without a stored explanation.",
+    source: 'coordination',
+    verified: 'none',
+  });
+});
+
 test('goalOutcome reuses precomputed transitions and tolerates malformed inputs', () => {
   const outcome = goalOutcome({
     status: 'Completed',

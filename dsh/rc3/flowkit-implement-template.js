@@ -57,6 +57,7 @@ export const IMPLEMENT_PROMPT_VARIABLES = Object.freeze([
   'priorObservations',
   'ownerNote',
   'knowledgeBrief',
+  'memoryBlock',
   'toolPolicy',
   'maxProposalBytes',
 ])
@@ -90,6 +91,7 @@ export const DEFAULT_PROPOSE_PROMPT = [
   '{{priorObservations}}',
   '{{ownerNote}}',
   '{{knowledgeBrief}}',
+  '{{memoryBlock}}',
   '',
   'Decide the next bounded proposal step. Request one read-only workspace tool with action "tool", submit one strict proposal with action "propose", ask the owner a focused question with action "ask", or stop with action "fail".',
   'Return one JSON object and nothing else: {"action":"tool"|"propose"|"ask"|"fail","tool":{"name":"list_workspace"|"search_workspace_text"|"read_workspace_text","args":{...}},"proposal":{"summary":"...","files":[{"path":"relative/path","kind":"write"|"create"|"delete","content":"..."}]},"question":"...","reason":"..."}',

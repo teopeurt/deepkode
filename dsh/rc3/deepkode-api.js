@@ -10,6 +10,7 @@
 //   POST /api/projects/:pid/workflows   {title,description,confirm_local?} → 202 {card_id,run_id} (FlowKit, plan Task 5)
 //   POST /api/projects/:pid/goals       {text,confirm_local?} → 202/200 goal intake (P2-4)
 //   POST /api/projects/:pid/changes     {text,confirm_local?} → 202 implement run | 409 not implementable (P3-3)
+//   POST /api/projects/:pid/coordinate  {text,confirm_local?} → 202 coordination run (Phase 4)
 //   GET  /api/workflows/:runId          → workflow detail (FlowKit linkage + snapshot)
 //   POST /api/workflows/:runId/cancel   → {ok}
 //   GET  /api/cards/:cardId            → CardDetail (includes all executions + optional workflow summary)
@@ -30,6 +31,15 @@ import {
 } from './flowkit-definition.js'
 import { normalizeWorkflowTemplate } from './flowkit-template.js'
 import { classifyGoal } from './goal-intent.js'
+import {
+  createMemoryCandidate,
+  listMemory,
+  approveMemory,
+  revokeMemory,
+  rejectMemory,
+  deleteMemory,
+  correctMemory,
+} from './deepkode-memory.js'
 
 // ---------- Execution-economics pricing (D3-7: server-ts/pricing.ts ported as-is + weekday fix) ----------
 // DeepSeek V4 peak/off-peak pricing: peak = Beijing time Mon–Fri 9:00–12:00 ∪ 14:00–18:00,
@@ -107,6 +117,20 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
       return json(res, 403, { error: e.message, code: e.code })
     }
     return json(res, 500, { error: e?.message ?? String(e) })
+  }
+  // Memory lifecycle typed errors (Phase 4): 404 unknown id, 400 invalid input/transition.
+  const memoryFailure = (res, e) => {
+    if (e?.code === 'MEMORY_NOT_FOUND') return json(res, 404, { error: e.message, code: e.code })
+    if (e?.code === 'MEMORY_INVALID_TRANSITION' || e?.code === 'MEMORY_INVALID_INPUT') {
+      return json(res, 400, { error: e.message, code: e.code })
+    }
+    return json(res, 500, { error: e?.message ?? String(e) })
+  }
+  const readMemoryBody = async (req) => {
+    let body
+    try { body = await readBody(req) } catch { return { error: 'invalid memory body' } }
+    if (body === null || typeof body !== 'object' || Array.isArray(body)) return { error: 'invalid memory body' }
+    return { body }
   }
   // Workflow typed errors (plan Task 5): executor/config problems fail closed with 503.
   const workflowFailure = (res, e) => {
@@ -573,6 +597,48 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
           })
         }
       }
+      // GET/POST /api/projects/:pid/memory —— project-scoped memory review list/create (Phase 4)
+      const memoryM = pathname.match(/^\/api\/projects\/([^/]+)\/memory$/)
+      if (memoryM) {
+        const pid = decodeURIComponent(memoryM[1])
+        const p = getProject(pid)
+        if (!p) return json(res, 404, { error: 'project not found' })
+        if (req.method === 'GET') {
+          const url = new URL(req.url ?? '', 'http://localhost')
+          const status = url.searchParams.get('status') || undefined
+          try {
+            const { records } = listMemory(storage, { projectId: pid, status, now: Date.now() })
+            return json(res, 200, { records })
+          } catch (e) {
+            return memoryFailure(res, e)
+          }
+        }
+        if (req.method === 'POST') {
+          const parsed = await readMemoryBody(req)
+          if (parsed.error) return json(res, 400, { error: parsed.error, code: 'MEMORY_INVALID_INPUT' })
+          const body = parsed.body
+          const allowed = new Set(['kind', 'title', 'content', 'expires_at'])
+          const extra = Object.keys(body).find((key) => !allowed.has(key))
+          if (extra !== undefined) {
+            return json(res, 400, { error: `unsupported memory field '${extra}'`, code: 'MEMORY_INVALID_INPUT' })
+          }
+          try {
+            const record = createMemoryCandidate(storage, {
+              projectId: pid,
+              kind: body.kind,
+              title: body.title,
+              content: body.content,
+              ...(Object.prototype.hasOwnProperty.call(body, 'expires_at') ? { expiresAt: body.expires_at } : {}),
+              provenance: { source: 'api', actor: 'owner' },
+              now: Date.now(),
+            })
+            return json(res, 201, { record })
+          } catch (e) {
+            return memoryFailure(res, e)
+          }
+        }
+        return json(res, 405, { error: 'method not allowed' })
+      }
       // POST /api/projects/:pid/changes —— implementation change intake (P3-3):
       // classifies the text with the same goal intent, starts an implement run
       // only for 'implement', refuses investigate goals with a typed 409 and
@@ -647,6 +713,60 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
           })
         }
       }
+      // POST /api/projects/:pid/coordinate —— coordination intake (Phase 4):
+      // starts a durable coordination run directly, no intent classification.
+      const coordinateM = pathname.match(/^\/api\/projects\/([^/]+)\/coordinate$/)
+      if (coordinateM && req.method === 'POST') {
+        const p = getProject(decodeURIComponent(coordinateM[1]))
+        if (!p) return json(res, 404, { error: 'project not found' })
+        let body
+        try { body = await readBody(req) } catch { return json(res, 400, { error: 'invalid body' }) }
+        if (!body || typeof body !== 'object' || Array.isArray(body)) {
+          return json(res, 400, { error: 'invalid body' })
+        }
+        const allowed = new Set(['text', 'confirm_local'])
+        const extra = Object.keys(body).find((key) => !allowed.has(key))
+        if (extra !== undefined) return json(res, 400, { error: `unsupported coordinate field '${extra}'` })
+        if (typeof body.text !== 'string' || body.text.length > 4000) {
+          return json(res, 400, { error: 'text must be a non-empty string of at most 4000 characters' })
+        }
+        const text = body.text.trim()
+        if (text.length === 0) {
+          return json(res, 400, { error: 'text must be a non-empty string of at most 4000 characters' })
+        }
+        if (Object.prototype.hasOwnProperty.call(body, 'confirm_local') && typeof body.confirm_local !== 'boolean') {
+          return json(res, 400, { error: 'confirm_local must be a boolean' })
+        }
+        const confirmLocal = body.confirm_local === true
+        if (!flowkit?.available?.()) {
+          return json(res, 503, { error: 'FlowKit executor is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
+        }
+        if (typeof flowkit.startCoordination !== 'function') {
+          return json(res, 503, { error: 'FlowKit coordination entry is unavailable', code: 'FLOWKIT_UNAVAILABLE' })
+        }
+        try {
+          const result = await flowkit.startCoordination({ project: p, goal: text, confirmLocal })
+          if (typeof result?.card_id !== 'string' || !result.card_id
+            || typeof result?.run_id !== 'string' || !result.run_id) {
+            throw Object.assign(new Error('FlowKit returned no coordination run'), { code: 'FLOWKIT_UNAVAILABLE' })
+          }
+          console.log(`[deepkode-api] coordination started project=${p.id} card=${result.card_id} run=${result.run_id}`)
+          return json(res, 202, { intent: 'coordinate', card_id: result.card_id, run_id: result.run_id })
+        } catch (e) {
+          const known = new Set([
+            'FLOWKIT_UNAVAILABLE', 'FLOWKIT_ACTIVITIES_MISSING', 'FLOWKIT_NOT_FOUND',
+            'WORKFLOW_ALREADY_EXISTS', 'FLOWKIT_INVALID_REQUEST', 'FLOWKIT_LINKAGE_INVALID',
+            'LOCAL_CONFIRMATION_REQUIRED', 'LOCAL_WORKSPACE_BUSY', 'LOCAL_OPERATION_UNAVAILABLE',
+            'LOCAL_WORKSPACE_REJECTED', 'LOCAL_LINK_REJECTED', 'LOCAL_FILE_REJECTED',
+            'LOCAL_FILE_TOO_LARGE', 'LOCAL_UTF8_INVALID',
+          ])
+          if (known.has(e?.code)) return workflowFailure(res, e)
+          return json(res, 503, {
+            error: e?.message ?? 'FlowKit executor is unavailable',
+            code: 'FLOWKIT_UNAVAILABLE',
+          })
+        }
+      }
       // POST /api/projects/:pid/workflows —— start a FlowKit workflow card (202: work continues in the background)
       const workflowsM = pathname.match(/^\/api\/projects\/([^/]+)\/workflows$/)
       if (workflowsM && req.method === 'POST') {
@@ -670,6 +790,83 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
         }
       }
       return json(res, 404, { error: 'not found' })
+    },
+  })
+
+  // /api/memory/* —— owner review actions for project memory records (Phase 4)
+  webServer.register({
+    kind: 'prefix',
+    path: '/api/memory',
+    handler: async (req, res) => {
+      const pathname = (req.url ?? '').split('?')[0]
+      const actionM = pathname.match(/^\/api\/memory\/([^/]+)\/(approve|revoke|reject|delete)$/)
+      const patchM = pathname.match(/^\/api\/memory\/([^/]+)$/)
+      if (!actionM && !patchM) return json(res, 404, { error: 'not found' })
+      if (actionM && req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+      if (patchM && req.method !== 'PATCH') return json(res, 405, { error: 'method not allowed' })
+      const parsed = await readMemoryBody(req)
+      if (parsed.error) return json(res, 400, { error: parsed.error, code: 'MEMORY_INVALID_INPUT' })
+      const body = parsed.body
+      const action = actionM ? actionM[2] : 'correct'
+      const id = decodeURIComponent(actionM ? actionM[1] : patchM[1])
+      const allowed = action === 'approve' || action === 'delete'
+        ? ['project_id', 'projectId']
+        : action === 'correct'
+          ? ['title', 'content', 'note', 'project_id', 'projectId']
+          : ['note', 'project_id', 'projectId']
+      const extra = Object.keys(body).find((key) => !allowed.includes(key))
+      if (extra !== undefined) {
+        return json(res, 400, { error: `unsupported memory field '${extra}'`, code: 'MEMORY_INVALID_INPUT' })
+      }
+      const hasProjectSnake = Object.prototype.hasOwnProperty.call(body, 'project_id')
+      const hasProjectCamel = Object.prototype.hasOwnProperty.call(body, 'projectId')
+      let bodyProjectId
+      if (hasProjectSnake || hasProjectCamel) {
+        const raw = hasProjectSnake ? body.project_id : body.projectId
+        if (raw !== undefined) {
+          if (typeof raw !== 'string') {
+            return json(res, 400, { error: 'project_id must be a string', code: 'MEMORY_INVALID_INPUT' })
+          }
+          bodyProjectId = raw
+        }
+      }
+      const note = Object.prototype.hasOwnProperty.call(body, 'note') ? body.note : undefined
+      if (note !== undefined && (typeof note !== 'string' || note.length > 2000)) {
+        return json(res, 400, { error: 'note must be a string of at most 2000 characters', code: 'MEMORY_INVALID_INPUT' })
+      }
+      try {
+        if (bodyProjectId !== undefined && typeof storage?.getMemoryRecord === 'function') {
+          const existing = storage.getMemoryRecord(id)
+          if (existing && existing.projectId !== bodyProjectId) {
+            return json(res, 404, { error: `memory record '${id}' not found`, code: 'MEMORY_NOT_FOUND' })
+          }
+        }
+        const nowMs = Date.now()
+        let record
+        if (action === 'approve') {
+          record = approveMemory(storage, { id, actor: 'owner', now: nowMs })
+        } else if (action === 'revoke') {
+          record = revokeMemory(storage, { id, actor: 'owner', ...(note !== undefined ? { note } : {}), now: nowMs })
+        } else if (action === 'reject') {
+          record = rejectMemory(storage, { id, actor: 'owner', ...(note !== undefined ? { note } : {}), now: nowMs })
+        } else if (action === 'delete') {
+          record = deleteMemory(storage, { id, actor: 'owner', now: nowMs })
+        } else {
+          const title = Object.prototype.hasOwnProperty.call(body, 'title') ? body.title : undefined
+          const content = Object.prototype.hasOwnProperty.call(body, 'content') ? body.content : undefined
+          record = correctMemory(storage, {
+            id,
+            ...(title !== undefined ? { title } : {}),
+            ...(content !== undefined ? { content } : {}),
+            actor: 'owner',
+            ...(note !== undefined ? { note } : {}),
+            now: nowMs,
+          })
+        }
+        return json(res, 200, { record })
+      } catch (e) {
+        return memoryFailure(res, e)
+      }
     },
   })
 
@@ -1390,7 +1587,7 @@ export function apply(ctx, { localMode = false, localRoots, localProtectedPaths 
     },
   })
 
-  console.log('[deepkode-api] business API registered: /api/projects* /api/cards* /api/tasks* /api/chats* /api/workflows* /api/workflow-definition /api/fs* /api/files*')
+  console.log('[deepkode-api] business API registered: /api/projects* /api/memory* /api/cards* /api/tasks* /api/chats* /api/workflows* /api/workflow-definition /api/fs* /api/files*')
 }
 
 // ---------- Workspace file tree (migrated from v1 listFileTree) ----------

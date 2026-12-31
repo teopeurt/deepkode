@@ -12,9 +12,98 @@ export const MAX_RESULT_EVIDENCE = 64
 const MAX_EVIDENCE_PATH_CHARS = 300
 const MAX_EVIDENCE_QUOTE_CHARS = 300
 
-const STAGE_ORDER = { investigate: 0, triage: 1, assess: 2, execute: 3, propose: 4, apply: 5, verify: 6, repair: 7 }
-const PHASE_ORDER = { investigate: 0, plan: 1, branch_task: 2, synthesize: 3, propose: 4, apply: 5, verify: 6, repair: 7 }
+const STAGE_ORDER = { investigate: 0, triage: 1, assess: 2, execute: 3, propose: 4, apply: 5, verify: 6, repair: 7, plan: 8, coordinate: 9, synth: 10 }
+const PHASE_ORDER = { investigate: 0, plan: 1, branch_task: 2, synthesize: 3, propose: 4, apply: 5, verify: 6, repair: 7, coordinate: 8, synth: 9 }
 const IMPLEMENT_REFS = ['propose_change', 'repair_change', 'apply_change', 'verify_change']
+const COORD_REFS = ['coordinator_plan', 'coordinate_step', 'coordinator_synth']
+
+const coordRefBase = (ref) => {
+  for (const base of COORD_REFS) {
+    if (ref === base || ref.startsWith(`${base}:`) || ref.startsWith(`${base}#`)) return base
+  }
+  return null
+}
+
+const coordRefIndex = (ref) => {
+  for (const base of COORD_REFS) {
+    if (ref === base) return 1
+    const match = new RegExp(`^${base}(?::|#)(\\d+)$`).exec(String(ref))
+    if (match) return Number(match[1])
+  }
+  return null
+}
+
+const coordOutput = (base, state) => {
+  const output = isPlainObject(state?.output) ? state.output : null
+  if (!output) return null
+  if (base === 'coordinator_plan') {
+    if (isPlainObject(output.plan)) return output.plan
+    if (isPlainObject(output.coordinator_plan)) return output.coordinator_plan
+    if (typeof output.decision === 'string' && (Object.prototype.hasOwnProperty.call(output, 'plan') || Object.prototype.hasOwnProperty.call(output, 'reason'))) return output
+    return null
+  }
+  if (base === 'coordinate_step') {
+    if (isPlainObject(output.coordinate)) return output.coordinate
+    if (isPlainObject(output.coordination) && typeof output.coordination.decision === 'string') return output.coordination
+    if (typeof output.decision === 'string') return output
+    return null
+  }
+  if (isPlainObject(output.coordinator)) return output.coordinator
+  if (isPlainObject(output.coordinator_synth)) return output.coordinator_synth
+  if (isPlainObject(output.coordination) && typeof output.coordination.decision === 'string') return output.coordination
+  if (typeof output.decision === 'string' && (Object.prototype.hasOwnProperty.call(output, 'answer') || Object.prototype.hasOwnProperty.call(output, 'reason'))) return output
+  return null
+}
+
+const coordAnswerText = (value) => {
+  if (typeof value === 'string') return value
+  if (isPlainObject(value) && typeof value.text === 'string') return value.text
+  return ''
+}
+
+const isCoordinationRun = (rows, templateId) => {
+  if (templateId === 'deepkode-coordination') return true
+  return rows.some((row) => row.handler === 'kernel.system_step' && coordRefBase(row.ref) !== null)
+}
+
+const buildCoordinationTasks = (rows) => {
+  let planTasks = null
+  for (const row of rows) {
+    if (row.handler !== 'kernel.system_step' || coordRefBase(row.ref) !== 'coordinator_plan') continue
+    const out = coordOutput('coordinator_plan', row.state)
+    if (out?.decision === 'dispatch' && isPlainObject(out.plan) && Array.isArray(out.plan.tasks)) {
+      planTasks = out.plan.tasks
+        .filter((task) => isPlainObject(task) && typeof task.id === 'string')
+        .map((task) => ({
+          id: task.id,
+          role: typeof task.role === 'string' ? task.role : '',
+          dependsOn: Array.isArray(task.dependsOn) ? task.dependsOn.filter((dep) => typeof dep === 'string') : [],
+        }))
+    }
+  }
+  if (!planTasks) return []
+  const resolved = new Map()
+  for (const row of rows) {
+    if (row.handler !== 'kernel.system_step' || coordRefBase(row.ref) !== 'coordinate_step') continue
+    const out = coordOutput('coordinate_step', row.state)
+    if (!isPlainObject(out) || !isPlainObject(out.taskResult)) continue
+    const taskId = typeof out.taskResult.taskId === 'string' && out.taskResult.taskId
+      ? out.taskResult.taskId
+      : (typeof out.taskId === 'string' ? out.taskId : '')
+    if (taskId) resolved.set(taskId, coordAnswerText(out.taskResult.answer))
+  }
+  return planTasks.map((task) => {
+    const done = resolved.has(task.id)
+    const summary = done ? cleanText(resolved.get(task.id)) : ''
+    return {
+      id: task.id,
+      role: task.role,
+      dependsOn: task.dependsOn,
+      status: done ? 'done' : 'pending',
+      ...(summary ? { summary } : {}),
+    }
+  })
+}
 
 const implementRefBase = (ref) => {
   for (const base of IMPLEMENT_REFS) {
@@ -130,6 +219,97 @@ const stepFromRow = (row) => {
   const output = isPlainObject(state.output) ? state.output : null
   if (!output) return null
   const sessionId = safeSessionId(state.session_id)
+
+  if (handler === 'kernel.system_step' && coordRefBase(ref)) {
+    const base = coordRefBase(ref)
+    const out = coordOutput(base, state)
+    if (!out) return null
+    const refMatch = coordRefIndex(ref)
+    const stateStep = Number(state.step)
+    const stepOrder = refMatch ?? (Number.isInteger(stateStep) && stateStep > 0 ? stateStep : null)
+    if (base === 'coordinator_plan') {
+      if (out.decision === 'dispatch' && isPlainObject(out.plan) && Array.isArray(out.plan.tasks)) {
+        const tasks = out.plan.tasks
+          .filter((task) => isPlainObject(task))
+          .map((task) => {
+            const id = safeLabel(typeof task.id === 'string' ? task.id : '', 40) || '(task)'
+            const role = safeLabel(typeof task.role === 'string' ? task.role : '', 40)
+            const goal = stripControl(task.goal)
+            return `${id}${role ? ` ${role}` : ''}${goal ? `: ${goal}` : ''}`
+          })
+        const count = out.plan.tasks.length
+        const raw = `Coordinated plan: ${count} task${count === 1 ? '' : 's'}: ${tasks.join('; ')}`
+        const { text, truncated } = boundText(raw)
+        if (!text) return null
+        return {
+          stage: 'plan', phase: 'plan', activity: 'coordinator_plan', sessionId, text, truncated,
+          key: row.key, stepOrder: Number.isInteger(stepOrder) ? stepOrder : null,
+        }
+      }
+      if (out.decision === 'fail' && typeof out.reason === 'string' && out.reason.trim()) {
+        const { text, truncated } = boundText(`Coordinated plan failed: ${stripControl(out.reason)}`)
+        if (!text) return null
+        return {
+          stage: 'plan', phase: 'plan', activity: 'coordinator_plan', sessionId, text, truncated,
+          key: row.key, stepOrder: Number.isInteger(stepOrder) ? stepOrder : null,
+        }
+      }
+      return null
+    }
+    if (base === 'coordinate_step') {
+      const taskId = typeof out.taskId === 'string' && out.taskId
+        ? safeLabel(out.taskId, 80)
+        : (isPlainObject(out.taskResult) && typeof out.taskResult.taskId === 'string'
+          ? safeLabel(out.taskResult.taskId, 80)
+          : (typeof state.taskId === 'string' ? safeLabel(state.taskId, 80) : ''))
+      const role = safeLabel(
+        typeof out.role === 'string' && out.role ? out.role : (typeof state.role === 'string' ? state.role : ''),
+        40,
+      )
+      const head = ['task', taskId || '?', role].filter(Boolean).join(' ')
+      let raw = ''
+      let isCoordTaskResult = false
+      if (typeof out.observation === 'string' && out.observation.trim().length > 0) {
+        raw = `${head}: ${out.observation}`
+      } else if (isPlainObject(out.taskResult)) {
+        const answer = coordAnswerText(out.taskResult.answer)
+        if (!answer.trim()) return null
+        raw = `${head} finished: ${answer}`
+        isCoordTaskResult = true
+      } else if (out.decision === 'fail' && typeof out.reason === 'string' && out.reason.trim()) {
+        raw = `Coordination failed: ${out.reason}`
+      }
+      if (!raw) return null
+      const { text, truncated } = boundText(raw)
+      if (!text) return null
+      return {
+        stage: 'coordinate', phase: 'coordinate', activity: 'coordinate_step', sessionId, text, truncated,
+        key: row.key, stepOrder: Number.isInteger(stepOrder) ? stepOrder : null, isCoordTaskResult,
+      }
+    }
+    if (base === 'coordinator_synth') {
+      let raw = ''
+      let isCoordSynthAnswer = false
+      let coordSummary = ''
+      if (out.decision === 'finish' && isPlainObject(out.answer) && typeof out.answer.text === 'string' && out.answer.text.trim()) {
+        const answerBound = boundText(out.answer.text)
+        raw = `Synthesis: ${out.answer.text}`
+        isCoordSynthAnswer = true
+        coordSummary = answerBound.text
+        if (answerBound.truncated) truncated = true
+      } else if (out.decision === 'fail' && typeof out.reason === 'string' && out.reason.trim()) {
+        raw = `Synthesis failed: ${out.reason}`
+      }
+      if (!raw) return null
+      const { text, truncated } = boundText(raw)
+      if (!text) return null
+      return {
+        stage: 'synth', phase: 'synth', activity: 'coordinator_synth', sessionId, text, truncated,
+        key: row.key, stepOrder: Number.isInteger(stepOrder) ? stepOrder : null, isCoordSynthAnswer,
+        ...(isCoordSynthAnswer ? { coordSummary } : {}),
+      }
+    }
+  }
 
   if (handler === 'kernel.system_step' && isInvestigateRef(ref)) {
     const inv = investigateOutput(output)
@@ -310,10 +490,16 @@ const stepFromRow = (row) => {
   return null
 }
 
-const evidenceFromRow = (row, finalInvestigateKey = null) => {
+const evidenceFromRow = (row, finalInvestigateKey = null, finalCoordSynthKey = null) => {
   const { handler, ref, state } = row
   const output = isPlainObject(state.output) ? state.output : null
   if (!output) return []
+  if (handler === 'kernel.system_step' && coordRefBase(ref)) {
+    if (coordRefBase(ref) !== 'coordinator_synth' || row.key !== finalCoordSynthKey) return []
+    const out = coordOutput('coordinator_synth', state)
+    const raw = isPlainObject(out?.answer) && Array.isArray(out.answer.evidence) ? out.answer.evidence : []
+    return raw.map(formatInvestigateEvidence).filter(Boolean)
+  }
   if (handler === 'kernel.system_step' && isInvestigateRef(ref)) {
     if (row.key !== finalInvestigateKey) return []
     const inv = investigateOutput(output)
@@ -465,9 +651,10 @@ const parseRows = (activityRows) => {
  * Steps are ordered by workflow stage, then plan / branch / synthesize, then
  * operation key; each text is bounded to MAX_RESULT_TEXT characters.
  */
-export function workflowResult({ run, activityRows } = {}) {
-  void run
-  const rows = parseRows(activityRows)
+export function workflowResult({ run, activityRows, templateId, workflowTemplate } = {}) {
+  const snapshot = isPlainObject(run) ? run : null
+  const rawRows = parseRows(activityRows)
+  const rows = rawRows
   const ordered = rows
     .slice()
     .sort((a, b) => {
@@ -492,6 +679,7 @@ export function workflowResult({ run, activityRows } = {}) {
   let investigateAnswerFound = false
   let investigateRowFound = false
   let finalInvestigateKey = null
+  let finalCoordSynthKey = null
 
   for (const row of ordered) {
     const step = stepFromRow(row)
@@ -501,6 +689,11 @@ export function workflowResult({ run, activityRows } = {}) {
       summary = step.text
       investigateAnswerFound = true
       finalInvestigateKey = row.key
+      if (step.truncated) truncated = true
+    }
+    if (step.isCoordSynthAnswer) {
+      summary = step.coordSummary ?? step.text
+      finalCoordSynthKey = row.key
       if (step.truncated) truncated = true
     }
     if (step.isSynthesis && !synthesisFound) {
@@ -525,7 +718,7 @@ export function workflowResult({ run, activityRows } = {}) {
   const evidence = []
   const seenEvidence = new Set()
   for (const row of ordered) {
-    for (const item of evidenceFromRow(row, finalInvestigateKey)) {
+    for (const item of evidenceFromRow(row, finalInvestigateKey, finalCoordSynthKey)) {
       if (item.length > MAX_RESULT_TEXT) truncated = true
       const text = cleanText(item)
       if (!text || seenEvidence.has(text)) continue
@@ -539,12 +732,20 @@ export function workflowResult({ run, activityRows } = {}) {
   }
 
   const implementResult = buildImplementResult(rows)
+  const coordinationRun = isCoordinationRun(
+    rows,
+    templateId
+      ?? (isPlainObject(workflowTemplate) ? workflowTemplate.id : undefined)
+      ?? snapshot?.templateId
+      ?? (isPlainObject(snapshot?.workflowTemplate) ? snapshot.workflowTemplate.id : undefined),
+  )
 
   return {
     summary,
     steps,
     evidence,
     truncated,
+    ...(coordinationRun ? { tasks: buildCoordinationTasks(ordered) } : {}),
     ...(implementResult ? { proposal: implementResult.proposal, verification: implementResult.verification } : {}),
   }
 }

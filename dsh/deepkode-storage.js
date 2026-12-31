@@ -216,6 +216,25 @@ class Storage {
         layout_json TEXT NOT NULL DEFAULT '{}',
         updated_at INTEGER NOT NULL
       );
+
+      -- Phase 4 project-scoped memory (reviewed lessons/facts/procedures/episodes with provenance)
+      CREATE TABLE IF NOT EXISTS memory_records (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        kind TEXT,
+        title TEXT,
+        content TEXT,
+        status TEXT,
+        provenance_json TEXT,
+        revision INTEGER,
+        created_at INTEGER,
+        updated_at INTEGER,
+        reviewed_by TEXT,
+        reviewed_at INTEGER,
+        expires_at INTEGER,
+        note TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_memory_records_project ON memory_records(project_id);
     `);
     const cols = this.db.prepare(`SELECT name FROM pragma_table_info('metrics')`).all();
     const have = new Set(cols.map((c) => c.name));
@@ -305,7 +324,7 @@ class Storage {
     this.db.prepare("UPDATE projects SET archived = 0, updated_at = ? WHERE id = ?").run(now(), id);
   }
   purgeProject(id) {
-    for (const table of ["approvals", "metrics", "policies", "kb_notes", "profiles", "chat_sessions", "cards"]) {
+    for (const table of ["approvals", "metrics", "policies", "kb_notes", "profiles", "chat_sessions", "cards", "memory_records"]) {
       this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(id);
     }
     this.db.prepare("DELETE FROM executions WHERE card_id IN (SELECT id FROM cards WHERE project_id = ?)").run(id);
@@ -714,6 +733,78 @@ class Storage {
     const info = this.db.prepare("DELETE FROM workflow_definitions WHERE id = ?").run(id);
     return info.changes > 0;
   }
+  // ---------- Project memory (Phase 4) ----------
+  insertMemoryRecord(record) {
+    const t = now();
+    const projectId = record.project_id ?? record.projectId;
+    const provenanceJson = typeof record.provenance_json === "string"
+      ? record.provenance_json
+      : JSON.stringify(record.provenance ?? {});
+    this.db.prepare(
+      `INSERT INTO memory_records (id, project_id, kind, title, content, status, provenance_json, revision, created_at, updated_at, reviewed_by, reviewed_at, expires_at, note)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      record.id,
+      projectId,
+      record.kind ?? null,
+      record.title ?? null,
+      record.content ?? null,
+      record.status ?? null,
+      provenanceJson,
+      record.revision ?? 1,
+      record.created_at ?? record.createdAt ?? t,
+      record.updated_at ?? record.updatedAt ?? t,
+      record.reviewed_by ?? record.reviewedBy ?? null,
+      record.reviewed_at ?? record.reviewedAt ?? null,
+      record.expires_at ?? record.expiresAt ?? null,
+      record.note ?? null
+    );
+    return this.getMemoryRecord(record.id);
+  }
+  getMemoryRecord(id) {
+    const row = this.db.prepare("SELECT * FROM memory_records WHERE id = ?").get(id);
+    return row ? rowToMemoryRecord(row) : void 0;
+  }
+  listMemoryRecords({ projectId, status } = {}) {
+    const filters = [];
+    const values = [];
+    if (projectId !== void 0) {
+      filters.push("project_id = ?");
+      values.push(projectId);
+    }
+    if (status !== void 0) {
+      filters.push("status = ?");
+      values.push(status);
+    }
+    const where = filters.length > 0 ? `WHERE ${filters.join(" AND ")}` : "";
+    const rows = this.db.prepare(
+      `SELECT * FROM memory_records ${where} ORDER BY updated_at DESC, created_at DESC, id ASC`
+    ).all(...values);
+    return rows.map(rowToMemoryRecord);
+  }
+  updateMemoryRecord(id, patch = {}) {
+    const fields = [];
+    const values = [];
+    const set = (column, value) => {
+      fields.push(`${column} = ?`);
+      values.push(value);
+    };
+    if (patch.kind !== void 0) set("kind", patch.kind);
+    if (patch.title !== void 0) set("title", patch.title);
+    if (patch.content !== void 0) set("content", patch.content);
+    if (patch.status !== void 0) set("status", patch.status);
+    if (patch.provenance_json !== void 0) set("provenance_json", patch.provenance_json);
+    else if (patch.provenance !== void 0) set("provenance_json", JSON.stringify(patch.provenance));
+    if (patch.revision !== void 0) set("revision", patch.revision);
+    if (patch.reviewed_by !== void 0) set("reviewed_by", patch.reviewed_by);
+    if (patch.reviewed_at !== void 0) set("reviewed_at", patch.reviewed_at);
+    if (patch.expires_at !== void 0) set("expires_at", patch.expires_at);
+    if (patch.note !== void 0) set("note", patch.note);
+    if (patch.updated_at !== void 0) set("updated_at", patch.updated_at);
+    if (fields.length === 0) return this.getMemoryRecord(id);
+    this.db.prepare(`UPDATE memory_records SET ${fields.join(", ")} WHERE id = ?`).run(...values, id);
+    return this.getMemoryRecord(id);
+  }
   close() {
     this.db.close();
   }
@@ -886,6 +977,32 @@ function rowToPolicy(r) {
     created_at: r.created_at,
     updated_at: r.updated_at
   };
+}
+function rowToMemoryRecord(r) {
+  let provenance = {};
+  try {
+    const parsed = JSON.parse(r.provenance_json ?? "{}");
+    if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) provenance = parsed;
+  } catch {
+    provenance = {};
+  }
+  const record = {
+    id: r.id,
+    projectId: r.project_id,
+    kind: r.kind,
+    title: r.title,
+    content: r.content,
+    status: r.status,
+    revision: r.revision ?? 1,
+    provenance,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at
+  };
+  if (r.reviewed_by !== null && r.reviewed_by !== void 0) record.reviewedBy = r.reviewed_by;
+  if (r.reviewed_at !== null && r.reviewed_at !== void 0) record.reviewedAt = r.reviewed_at;
+  if (r.expires_at !== null && r.expires_at !== void 0) record.expiresAt = r.expires_at;
+  if (r.note !== null && r.note !== void 0) record.note = r.note;
+  return record;
 }
 function rowToWorkflowRun(r) {
   return {
