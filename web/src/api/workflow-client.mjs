@@ -110,10 +110,18 @@ export function cancelWorkflowRequest(runId, { fetchImpl, base } = {}) {
  */
 export async function updateWorkflowRequest(runId, body, { fetchImpl, base } = {}) {
   const fetchFn = fetchImpl || fetch;
+  const payload = isObject(body) ? { ...body } : {};
+  if (
+    payload.proposal_digest === undefined
+    || payload.proposal_digest === null
+    || payload.proposal_digest === ''
+  ) {
+    delete payload.proposal_digest;
+  }
   const res = await fetchFn(normalizeBase(base) + `/workflows/${encodeURIComponent(runId)}/update`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body ?? {}),
+    body: JSON.stringify(payload),
   });
   const text = await res.text().catch(() => '');
   let parsed = {};

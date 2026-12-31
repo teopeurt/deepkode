@@ -563,6 +563,172 @@ test('goalOutcome mirrors detail diagnostics.artifacts_status when supplied', ()
   assert.equal(invalid.verified, 'none');
 });
 
+test('goalOutcome maps implement runs: approval wait, verified success, reject, refused apply and failed tests', () => {
+  const proposal = {
+    summary: 'Add greeting module',
+    files: [{ path: 'src/greet.js', kind: 'create', content: 'hi\n' }],
+    digest: 'a'.repeat(64),
+    scopeDigest: 'b'.repeat(64),
+    totalBytes: 3,
+  };
+  const proposeRow = (extra = {}) => row(
+    'wf-imp:kernel.system_step:propose_change:2',
+    { step: 2, output: { propose: { decision: 'propose', proposal } }, session_id: 'task-1' },
+    1,
+  );
+  const verifyRow = (verify, extra = {}) => row(
+    'wf-imp:kernel.system_step:verify_change:1',
+    { step: 1, output: { verify: { passed: true, exitCode: 0, tail: '', repairCount: 0, sandboxDigest: 'abc', ...verify } }, session_id: 'task-v' },
+    3,
+  );
+  const applyRow = (apply) => row(
+    'wf-imp:kernel.system_step:apply_change:1',
+    { step: 1, output: { apply }, session_id: null },
+    2,
+  );
+
+  const awaiting = goalOutcome({
+    status: 'Waiting',
+    stage: 'awaiting_approval',
+    run: {
+      status: 'Waiting',
+      stage: 'awaiting_approval',
+      projections: { kernelState: { phase: 'human', state: { pendingRole: 'owner' } } },
+    },
+    activityRows: [proposeRow()],
+  });
+  assert.deepEqual(awaiting, {
+    state: 'needs_input',
+    reason: 'Approval required for the proposed change.',
+    source: 'implement',
+    verified: 'none',
+  });
+
+  const asked = goalOutcome({
+    status: 'Waiting',
+    stage: 'awaiting_owner',
+    run: {
+      status: 'Waiting',
+      stage: 'awaiting_owner',
+      projections: { kernelState: { phase: 'human', state: { pendingRole: 'owner' } } },
+    },
+    activityRows: [
+      row('wf-imp:kernel.system_step:propose_change:1', {
+        step: 1,
+        output: { propose: { decision: 'ask', question: 'Which module should change?' } },
+        session_id: 'task-1',
+      }),
+    ],
+  });
+  assert.deepEqual(asked, {
+    state: 'needs_input',
+    reason: 'Which module should change?',
+    source: 'implement',
+    verified: 'none',
+  });
+
+  const verified = goalOutcome({
+    status: 'Completed',
+    stage: 'done',
+    run: { status: 'Completed', stage: 'done' },
+    activityRows: [proposeRow(), applyRow({ status: 'applied', files: [] }), verifyRow({})],
+  });
+  assert.deepEqual(verified, {
+    state: 'succeeded',
+    reason: 'Change applied and tests passed.',
+    source: 'implement',
+    verified: 'recorded',
+  });
+
+  // Never succeeded without a passing verify row.
+  const unverified = goalOutcome({
+    status: 'Completed',
+    stage: 'done',
+    run: { status: 'Completed', stage: 'done' },
+    activityRows: [proposeRow(), applyRow({ status: 'applied', files: [] })],
+  });
+  assert.equal(unverified.state, 'unsuccessful');
+  assert.match(unverified.reason, /Verification is missing/i);
+  assert.match(unverified.verified, /^(none|reported|recorded|unavailable)$/);
+  const failingVerifyAtDone = goalOutcome({
+    status: 'Completed',
+    stage: 'done',
+    run: { status: 'Completed', stage: 'done' },
+    activityRows: [proposeRow(), verifyRow({ passed: false, exitCode: 1, tail: 'boom' })],
+  });
+  assert.equal(failingVerifyAtDone.state, 'unsuccessful');
+
+  const rejected = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    run: {
+      status: 'Completed',
+      stage: 'failed',
+      projections: { kernelState: { events: transitionEvents([[1, 'awaiting_approval', 'failed', 'reject']]) } },
+    },
+    activityRows: [proposeRow()],
+  });
+  assert.deepEqual(rejected, {
+    state: 'unsuccessful',
+    reason: 'Proposal rejected by the owner.',
+    source: 'implement',
+    verified: 'none',
+  });
+
+  const refused = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    run: {
+      status: 'Completed',
+      stage: 'failed',
+      projections: { kernelState: { events: transitionEvents([[1, 'apply', 'failed', 'fail']]) } },
+    },
+    activityRows: [
+      proposeRow(),
+      applyRow({ status: 'refused', reason: 'APPROVAL_EXPIRED', files: [] }),
+    ],
+  });
+  assert.equal(refused.state, 'unsuccessful');
+  assert.equal(refused.source, 'implement');
+  assert.match(refused.reason, /APPROVAL_EXPIRED/);
+  assert.match(refused.reason, /expired/i);
+
+  const failedTests = goalOutcome({
+    status: 'Completed',
+    stage: 'failed',
+    run: {
+      status: 'Completed',
+      stage: 'failed',
+      projections: {
+        kernelState: {
+          events: transitionEvents([
+            [1, 'verify', 'repair', 'repair'],
+            [2, 'verify', 'failed', 'fail'],
+          ]),
+        },
+      },
+    },
+    activityRows: [
+      proposeRow(),
+      verifyRow({ passed: false, exitCode: 1, tail: 'AssertionError: expected 2 got 1', repairCount: 2 }),
+      row('wf-imp:kernel.system_step:repair_change:1', {
+        step: 1,
+        output: { repair: { decision: 'repaired', proposal: { ...proposal, summary: 'v2' } } },
+        session_id: 'task-r1',
+      }, 2),
+      row('wf-imp:kernel.system_step:repair_change:2', {
+        step: 2,
+        output: { repair: { decision: 'repaired', proposal: { ...proposal, summary: 'v3' } } },
+        session_id: 'task-r2',
+      }, 4),
+    ],
+  });
+  assert.equal(failedTests.state, 'unsuccessful');
+  assert.equal(failedTests.source, 'verify');
+  assert.match(failedTests.reason, /Tests failed after 2 repair attempt\(s\)/);
+  assert.match(failedTests.reason, /AssertionError: expected 2 got 1/);
+});
+
 test('goalOutcome reuses precomputed transitions and tolerates malformed inputs', () => {
   const outcome = goalOutcome({
     status: 'Completed',

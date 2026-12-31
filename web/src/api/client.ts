@@ -189,11 +189,36 @@ export interface WorkflowResultStep {
   text: string;
 }
 
+export interface WorkflowProposalFile {
+  path: string;
+  kind: 'write' | 'create' | 'delete';
+}
+
+export interface WorkflowProposal {
+  status: string;
+  summary: string;
+  digest: string | null;
+  scopeDigest: string;
+  files: WorkflowProposalFile[];
+  totalBytes: number;
+  verifyCommand: string;
+  approvalExpiresAt?: string | number;
+}
+
+export interface WorkflowVerification {
+  passed: boolean;
+  exitCode: number;
+  repairCount: number;
+  tail: string;
+}
+
 export interface WorkflowResult {
   summary: string | null;
   steps: WorkflowResultStep[];
   evidence: string[];
   truncated: boolean;
+  proposal: WorkflowProposal | null;
+  verification: WorkflowVerification | null;
 }
 
 /** Server diagnostics for workflow evidence completeness (optional in older backends). */
@@ -214,6 +239,7 @@ export interface WorkflowRunDetailDetail {
   diagnostics?: WorkflowRunDetailDiagnostics;
   outcome?: WorkflowOutcome | null;
   result?: WorkflowResult | null;
+  stage?: string;
   revision?: string | null;
   waitId?: string | null;
   wait_id?: string | null;
@@ -283,6 +309,8 @@ export interface WorkflowUpdateInput {
   action: string;
   expectedRevision: string;
   waitId: string;
+  /** Current proposal digest (64-hex); required for implement approval, sent as proposal_digest. */
+  proposalDigest?: string;
   /** Optional bounded untrusted context note; omitted when empty. */
   note?: string;
 }
@@ -320,6 +348,7 @@ export async function updateWorkflow(runId: string, input: WorkflowUpdateInput):
     operationId: crypto.randomUUID(),
     expectedRevision: input.expectedRevision,
     waitId: input.waitId,
+    ...(input.proposalDigest !== undefined ? { proposalDigest: input.proposalDigest } : {}),
     ...(input.note !== undefined ? { note: input.note } : {}),
   }) as Record<string, unknown>;
   try {

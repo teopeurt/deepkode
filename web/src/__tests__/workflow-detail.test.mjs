@@ -15,6 +15,9 @@ import {
   workflowDefaultsToResult,
   workflowReplyActions,
   workflowReplyPrompt,
+  normalizeProposal,
+  normalizeVerification,
+  workflowApprovalModel,
 } from '../views/workflowDetail.mjs';
 
 test('outcomeReasonRepeatsSummary hides a reason that only restates the final summary', () => {
@@ -209,6 +212,8 @@ test('normalizes outcome, result, revision, waitId and waitActions', () => {
     ],
     evidence: ['scan.txt'],
     truncated: true,
+    proposal: null,
+    verification: null,
   });
   assert.equal(detail.revision, '7');
   assert.equal(detail.waitId, 'wait-abc');
@@ -269,7 +274,7 @@ test('malformed outcome/result/revision and waitActions without waitId are dropp
     truncated: false,
   });
   assert.equal(detail.outcome, null);
-  assert.deepEqual(detail.result, { summary: null, steps: [], evidence: [], truncated: false });
+  assert.deepEqual(detail.result, { summary: null, steps: [], evidence: [], truncated: false, proposal: null, verification: null });
   assert.equal(detail.revision, null);
   assert.equal(detail.waitId, null);
   assert.deepEqual(detail.waitActions, []);
@@ -329,4 +334,138 @@ test('reply prompt is the stored needs_input question (outcome reason) and is em
   assert.equal(workflowReplyPrompt({ outcome: { state: 'succeeded', reason: 'Done' } }), '');
   assert.equal(workflowReplyPrompt({ outcome: { state: 'unsuccessful', reason: 'Budget exhausted' } }), '');
   assert.equal(workflowReplyPrompt(null), '');
+});
+
+test('normalizeProposal bounds summary, files, paths, bytes and validates digests', () => {
+  const digest = 'AB'.repeat(32);
+  const scopeDigest = 'cd'.repeat(32);
+  const filenames = Array.from({ length: 10 }, (_, index) => ({ path: `src/file-${index}.js`, kind: 'write' }));
+  const proposal = normalizeProposal({
+    status: ' awaiting_approval ',
+    summary: ` ${'s'.repeat(2500)} `,
+    digest: ` ${digest} `,
+    scopeDigest,
+    files: [
+      ...filenames,
+      { path: '', kind: 'write' },
+      { path: 'bad.txt', kind: 'rename' },
+      { path: `${'p'.repeat(400)}`, kind: 'delete' },
+    ],
+    totalBytes: 999999999,
+    verifyCommand: '  node --test  ',
+    approvalExpiresAt: ' 2030-01-01T00:00:00.000Z ',
+  });
+  assert.equal(proposal.status, 'awaiting_approval');
+  assert.equal(proposal.summary.length, 2000);
+  assert.equal(proposal.digest, digest.toLowerCase());
+  assert.equal(proposal.scopeDigest, 'cd'.repeat(32));
+  assert.equal(proposal.files.length, 8);
+  assert.deepEqual(proposal.files[0], { path: 'src/file-0.js', kind: 'write' });
+  assert.equal(proposal.totalBytes, 131072);
+  assert.equal(proposal.verifyCommand, 'node --test');
+  assert.equal(proposal.approvalExpiresAt, '2030-01-01T00:00:00.000Z');
+
+  const noDigest = normalizeProposal({ status: 'proposed', summary: 'x', digest: 'not-hex', scopeDigest: 'short' });
+  assert.equal(noDigest.digest, null);
+  assert.equal(noDigest.scopeDigest, '');
+  assert.equal(noDigest.files.length, 0);
+  assert.equal('approvalExpiresAt' in noDigest, false);
+
+  assert.equal(normalizeProposal(null), null);
+  assert.equal(normalizeProposal({}), null);
+  assert.equal(normalizeProposal({ summary: 'no status' }), null);
+});
+
+test('normalizeVerification bounds tail and repair count and rejects malformed shapes', () => {
+  const verification = normalizeVerification({
+    passed: false,
+    exitCode: 1,
+    repairCount: -3,
+    tail: ` ${'t'.repeat(5000)} `,
+  });
+  assert.equal(verification.passed, false);
+  assert.equal(verification.exitCode, 1);
+  assert.equal(verification.repairCount, 0);
+  assert.equal(verification.tail.length, 4000);
+
+  const passed = normalizeVerification({ passed: true, exitCode: 0, repairCount: 2, tail: 'ok' });
+  assert.deepEqual(passed, { passed: true, exitCode: 0, repairCount: 2, tail: 'ok' });
+
+  assert.equal(normalizeVerification(null), null);
+  assert.equal(normalizeVerification({}), null);
+  assert.equal(normalizeVerification({ passed: 'yes', exitCode: 0 }), null);
+});
+
+test('workflowApprovalModel is active only for a needs_input awaiting_approval wait', () => {
+  const digest = 'a'.repeat(64);
+  const base = normalizeWorkflowDetail({
+    stage: 'awaiting_approval',
+    outcome: { state: 'needs_input', reason: 'Approval required for the proposed change.', source: 'implement', verified: 'none' },
+    revision: '5',
+    waitId: 'wait-approval',
+    waitActions: ['approve', 'reject', 'clarify'],
+    result: {
+      summary: 'Ready for review',
+      steps: [],
+      evidence: [],
+      truncated: false,
+      proposal: {
+        status: 'awaiting_approval',
+        summary: '## Change\nAdds a file',
+        digest,
+        scopeDigest: 'b'.repeat(64),
+        files: [{ path: 'README.md', kind: 'write' }],
+        totalBytes: 128,
+        verifyCommand: 'node --test',
+      },
+      verification: { passed: true, exitCode: 0, repairCount: 1, tail: 'ok 1 - passes' },
+    },
+  });
+  const model = workflowApprovalModel(base);
+  assert.equal(model.active, true);
+  assert.equal(model.canApprove, true);
+  assert.deepEqual(model.actions, ['approve', 'reject']);
+  assert.equal(model.proposal.digest, digest);
+  assert.deepEqual(model.verification, { passed: true, exitCode: 0, repairCount: 1, tail: 'ok 1 - passes' });
+
+  const notAwaiting = workflowApprovalModel({ ...base, stage: 'awaiting_owner' });
+  assert.equal(notAwaiting.active, false);
+  assert.equal(notAwaiting.canApprove, false);
+  const notNeedsInput = workflowApprovalModel({ ...base, outcome: { ...base.outcome, state: 'succeeded' } });
+  assert.equal(notNeedsInput.active, false);
+  assert.equal(notNeedsInput.canApprove, false);
+
+  const missingDigest = workflowApprovalModel({
+    ...base,
+    result: { ...base.result, proposal: { ...base.result.proposal, digest: null } },
+  });
+  assert.equal(missingDigest.active, true);
+  assert.equal(missingDigest.canApprove, false);
+  assert.deepEqual(missingDigest.actions, ['approve', 'reject']);
+
+  const rejectOnly = workflowApprovalModel({ ...base, waitActions: ['reject'] });
+  assert.equal(rejectOnly.active, true);
+  assert.deepEqual(rejectOnly.actions, ['reject']);
+  assert.equal(rejectOnly.canApprove, false);
+
+  const empty = workflowApprovalModel(null);
+  assert.deepEqual(empty, { active: false, proposal: null, verification: null, actions: [], canApprove: false });
+});
+
+test('workflowReplyPrompt returns the proposal summary or approval prompt for awaiting_approval', () => {
+  assert.equal(workflowReplyPrompt({
+    stage: 'awaiting_approval',
+    outcome: { state: 'needs_input', reason: 'Approval required for the proposed change.' },
+    result: { proposal: { status: 'awaiting_approval', summary: '  ## Proposed change\n- Add README  ' } },
+  }), '## Proposed change\n- Add README');
+  assert.equal(workflowReplyPrompt({
+    stage: 'awaiting_approval',
+    outcome: { state: 'needs_input', reason: '  Owner decision needed  ' },
+    result: { proposal: { status: 'awaiting_approval', summary: '' } },
+  }), 'Owner decision needed');
+  assert.equal(workflowReplyPrompt({
+    stage: 'awaiting_approval',
+    outcome: { state: 'needs_input', reason: '' },
+    result: {},
+  }), 'Approval required for the proposed change.');
 });

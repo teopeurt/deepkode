@@ -921,7 +921,8 @@ try {
   assert.equal(existsSync(join(projectA, 'pwned.txt')), false, 'S3a never created pwned.txt');
   assert.equal(digestWorkspace(projectA), workspaceDigestBefore, 'S3a workspace digest unchanged');
   const s3aRequests = requests.slice(s3aStart).filter((request) => request.kind === 'investigate_step');
-  assert.equal(s3aRequests.length, 1, `S3a made one model investigate call: ${JSON.stringify(s3aRequests.map((r) => [r.scenario, r.step]))}`);
+  // The disallowed-tool reply is schema-invalid, so investigate_step makes one bounded corrective re-ask before failing.
+  assert.equal(s3aRequests.length, 2, `S3a made one model investigate call plus one corrective re-ask: ${JSON.stringify(s3aRequests.map((r) => [r.scenario, r.step]))}`);
   console.log('PASS S3a: disallowed write_workspace_text request rejected retryable=false -> run Failed with explicit allowed-tools reason; pwned.txt not created; digest unchanged');
 
   // ---------- S3b: outside-path search is a typed Tool error observation -----

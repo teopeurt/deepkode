@@ -207,6 +207,158 @@ const investigateLastText = (rows) => {
   return ''
 }
 
+const IMPLEMENT_STAGES = new Set(['propose', 'awaiting_approval', 'apply', 'verify', 'repair'])
+const IMPLEMENT_REFS = ['propose_change', 'repair_change', 'apply_change', 'verify_change']
+
+const implementRefBase = (ref) => {
+  for (const base of IMPLEMENT_REFS) {
+    if (ref === base || ref.startsWith(`${base}:`) || ref.startsWith(`${base}#`)) return base
+  }
+  return null
+}
+
+const implementRefIndex = (ref) => {
+  for (const base of IMPLEMENT_REFS) {
+    const match = new RegExp(`^${base}(?::|#)(\\d+)$`).exec(String(ref))
+    if (match) return Number(match[1])
+  }
+  return null
+}
+
+const implementInfo = (rows) => {
+  const info = {
+    implementSeen: false,
+    proposal: null,
+    proposalIndex: -1,
+    proposalOrder: -1,
+    verification: null,
+    verificationIndex: -1,
+    verificationOrder: -1,
+    apply: null,
+    applyIndex: -1,
+    applyOrder: -1,
+    repairCount: 0,
+    repairRows: 0,
+    lastRepair: null,
+    lastRepairOrder: -1,
+    question: '',
+    failReason: '',
+  }
+  let order = 0
+  for (const row of rows) {
+    if (row.malformed) continue
+    if (row.handler === 'host.approval' || row.handler === 'host.effect') {
+      info.implementSeen = true
+      continue
+    }
+    if (row.handler !== 'kernel.system_step') continue
+    const base = implementRefBase(row.ref)
+    if (!base) continue
+    info.implementSeen = true
+    const output = isPlainObject(row.state.output) ? row.state.output : null
+    if (!output) continue
+    const refIdx = implementRefIndex(row.ref)
+    const stateIdx = Number(row.state.step)
+    const index = refIdx ?? (Number.isInteger(stateIdx) && stateIdx > 0 ? stateIdx : -1)
+    const currentOrder = order++
+    if (base === 'propose_change') {
+      const propose = isPlainObject(output.propose) ? output.propose : null
+      if (!propose) continue
+      if (propose.decision === 'propose' && isPlainObject(propose.proposal)) {
+        if (index > info.proposalIndex || (index === info.proposalIndex && currentOrder > info.proposalOrder)) {
+          info.proposal = propose.proposal
+          info.proposalIndex = index
+          info.proposalOrder = currentOrder
+        }
+      } else if (propose.decision === 'ask' && typeof propose.question === 'string' && propose.question.trim()) {
+        info.question = propose.question
+      } else if (propose.decision === 'fail' && typeof propose.reason === 'string' && propose.reason.trim()) {
+        info.failReason = propose.reason
+      }
+    } else if (base === 'repair_change') {
+      info.repairRows += 1
+      const repair = isPlainObject(output.repair) ? output.repair : null
+      if (!repair) continue
+      info.lastRepair = repair
+      info.lastRepairOrder = currentOrder
+      if (repair.decision === 'repaired') {
+        info.repairCount += 1
+        if (isPlainObject(repair.proposal) && index >= info.proposalIndex) {
+          info.proposal = repair.proposal
+          info.proposalIndex = index
+          info.proposalOrder = currentOrder
+        }
+      }
+    } else if (base === 'apply_change') {
+      const apply = isPlainObject(output.apply) ? output.apply : null
+      if (apply && (index > info.applyIndex || (index === info.applyIndex && currentOrder > info.applyOrder))) {
+        info.apply = apply
+        info.applyIndex = index
+        info.applyOrder = currentOrder
+      }
+    } else if (base === 'verify_change') {
+      const verify = isPlainObject(output.verify) ? output.verify : null
+      if (verify && (index > info.verificationIndex || (index === info.verificationIndex && currentOrder > info.verificationOrder))) {
+        info.verification = verify
+        info.verificationIndex = index
+        info.verificationOrder = currentOrder
+      }
+    }
+  }
+  return info
+}
+
+const APPROVAL_BINDING_TEXT = {
+  APPROVAL_MISSING: 'Approval is missing for this proposal.',
+  APPROVAL_EXPIRED: 'Approval expired before the change was applied.',
+  APPROVAL_STALE: 'Approval is stale because the proposal changed after approval.',
+  APPROVAL_SCOPE_MISMATCH: 'Approval scope does not match the proposed change.',
+}
+
+const bindingReasonText = (code) => {
+  const key = typeof code === 'string' ? code : ''
+  const human = APPROVAL_BINDING_TEXT[key]
+  if (human) return `Apply refused (${key}): ${human}`
+  return key ? `Apply refused (${key}).` : 'Apply was refused.'
+}
+
+const verificationFailureText = (verify, repairCount) => {
+  const tail = cleanText(verify?.tail, 360)
+  const attempts = Number.isFinite(Number(repairCount)) ? Number(repairCount) : 0
+  const base = `Tests failed after ${attempts} repair attempt(s)`
+  if (tail) return `${base}: ${tail}`
+  return `${base} (exit code ${verify?.exitCode ?? 1}).`
+}
+
+const implementFailureOutcome = (info, transitions, verified) => {
+  const list = Array.isArray(transitions) ? transitions : []
+  const lastReject = [...list].reverse().find((entry) => entry && entry.action === 'reject')
+  if (lastReject) {
+    return { state: 'unsuccessful', reason: 'Proposal rejected by the owner.', source: 'implement', verified }
+  }
+  if (info.apply && info.apply.status === 'refused') {
+    return { state: 'unsuccessful', reason: boundedReason(bindingReasonText(info.apply.reason)), source: 'implement', verified }
+  }
+  if (info.lastRepair && info.lastRepair.decision === 'give_up' && !(info.verification && info.verification.passed === false)) {
+    return { state: 'unsuccessful', reason: boundedReason(info.lastRepair.reason, 'Repair was abandoned.'), source: 'implement', verified }
+  }
+  if (info.verification && info.verification.passed === false) {
+    return {
+      state: 'unsuccessful',
+      reason: boundedReason(verificationFailureText(info.verification, info.repairCount)),
+      source: 'verify',
+      verified,
+    }
+  }
+  if (info.lastRepair && info.lastRepair.decision === 'give_up') {
+    return { state: 'unsuccessful', reason: boundedReason(info.lastRepair.reason, 'Repair was abandoned.'), source: 'implement', verified }
+  }
+  if (info.failReason) {
+    return { state: 'unsuccessful', reason: boundedReason(info.failReason), source: 'implement', verified }
+  }
+  return null
+}
+
 const synthesisSummary = (rows) => {
   let text = ''
   for (const row of rows) {
@@ -385,14 +537,43 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
   const stageName = cleanText(typeof rawStage === 'string' ? rawStage : '', 120)
   const rows = orderedRows(activityRows)
   const verified = resolveVerified(activityRows, artifactsStatus)
+  const info = implementInfo(rows)
+  const implementRun = info.implementSeen || IMPLEMENT_STAGES.has(stageName)
+  const implementVerified = info.verification && info.verification.passed === true ? 'recorded' : verified
 
   if (statusName === 'Cancelled') {
-    return { state: 'cancelled', reason: 'Workflow run was cancelled.', source: 'engine', verified }
+    return { state: 'cancelled', reason: 'Workflow run was cancelled.', source: 'engine', verified: implementRun ? implementVerified : verified }
   }
 
   if (statusName === 'Waiting') {
     const kernelState = isPlainObject(snapshot.projections?.kernelState) ? snapshot.projections.kernelState : {}
     if (kernelState.phase === 'human') {
+      if (implementRun) {
+        if (stageName === 'awaiting_approval') {
+          return {
+            state: 'needs_input',
+            reason: 'Approval required for the proposed change.',
+            source: 'implement',
+            verified: implementVerified,
+          }
+        }
+        if (info.question) {
+          return {
+            state: 'needs_input',
+            reason: boundedReason(info.question),
+            source: 'implement',
+            verified: implementVerified,
+          }
+        }
+        if (stageName === 'awaiting_owner') {
+          return {
+            state: 'needs_input',
+            reason: 'Waiting for owner input.',
+            source: 'implement',
+            verified: implementVerified,
+          }
+        }
+      }
       const question = investigateQuestion(rows)
       if (question) {
         return {
@@ -420,6 +601,22 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
 
   if (statusName === 'Completed') {
     if (stageName === 'done') {
+      if (implementRun) {
+        if (info.verification && info.verification.passed === true) {
+          return {
+            state: 'succeeded',
+            reason: 'Change applied and tests passed.',
+            source: 'implement',
+            verified: 'recorded',
+          }
+        }
+        return {
+          state: 'unsuccessful',
+          reason: 'Verification is missing: no passing test run was recorded.',
+          source: 'implement',
+          verified: implementVerified,
+        }
+      }
       const answerText = investigateAnswerText(rows)
       if (answerText) {
         return { state: 'succeeded', reason: boundedReason(answerText, 'Completed'), source: 'investigate', verified }
@@ -443,6 +640,10 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
     }
 
     const list = transitionsFor(snapshot, transitions)
+    if (implementRun) {
+      const implementFailure = implementFailureOutcome(info, list, implementVerified)
+      if (implementFailure) return implementFailure
+    }
     const intoFinal = list.filter((entry) => typeof entry.to === 'string' && entry.to === rawStage)
     const last = intoFinal.length > 0 ? intoFinal[intoFinal.length - 1] : null
     const fromStage = typeof last?.from === 'string' ? last.from : ''
@@ -491,6 +692,10 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
   }
 
   if (statusName === 'Failed' || statusName === 'Terminated') {
+    if (implementRun) {
+      const implementFailure = implementFailureOutcome(info, transitionsFor(snapshot, transitions), implementVerified)
+      if (implementFailure) return implementFailure
+    }
     const text = failureTexts(snapshot).find((entry) => entry.length > 0) ?? ''
     if (text) {
       if (isTransitionLimit(text)) {

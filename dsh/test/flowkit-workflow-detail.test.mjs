@@ -1038,3 +1038,116 @@ test('workflowResult orders by stage then operation key, skips malformed rows, a
   const empty = workflowResult({ run: null, activityRows: null });
   assert.deepEqual(empty, { summary: '', steps: [], evidence: [], truncated: false });
 });
+
+test('workflowResult maps implement proposal, verification and propose/apply/verify/repair steps', () => {
+  const digest = 'a'.repeat(64);
+  const scopeDigest = 'b'.repeat(64);
+  const proposal = {
+    summary: 'Add greeting module',
+    digest,
+    scopeDigest,
+    totalBytes: 12,
+    files: [
+      { path: 'src/greet.js', kind: 'create', content: 'hi\n' },
+      { path: 'old.txt', kind: 'delete' },
+    ],
+  };
+  const rows = [
+    row('wf-imp:kernel.system_step:propose_change:1', {
+      step: 1,
+      session_id: 'task-1',
+      tool: { name: 'list_workspace', args: { path: '.' } },
+      output: { propose: { decision: 'tool', observation: 'list_workspace({"path":"."}) -> {"entries":[]}' } },
+    }),
+    row('wf-imp:kernel.system_step:propose_change:2', {
+      step: 2,
+      session_id: 'task-2',
+      output: { propose: { decision: 'propose', proposal } },
+    }),
+    row('wf-imp:host.approval:3', {
+      actor: 'owner',
+      operationId: 'op-1',
+      proposalDigest: digest,
+      scopeDigest,
+      revision: '3',
+      expiresAt: 123456,
+    }),
+    row('wf-imp:kernel.system_step:apply_change:1', {
+      step: 1,
+      output: { apply: { status: 'applied', files: [{ path: 'src/greet.js', kind: 'create', sha256: 'c'.repeat(64) }] } },
+    }),
+    row('wf-imp:kernel.system_step:verify_change:1', {
+      step: 1,
+      output: { verify: { passed: false, exitCode: 1, tail: 'AssertionError: boom', repairCount: 1, sandboxDigest: 'd'.repeat(64) } },
+    }),
+    row('wf-imp:kernel.system_step:repair_change:1', {
+      step: 1,
+      output: { repair: { decision: 'repaired', proposal: { ...proposal, summary: 'v2' } } },
+      session_id: 'task-r',
+    }),
+    row('wf-imp:host.effect:' + digest, {
+      status: 'done', at: 1, result: [{ path: 'src/greet.js', sha256: 'c'.repeat(64) }],
+    }),
+  ];
+  const result = workflowResult({ run: {}, activityRows: rows });
+  assert.deepEqual(result.steps.map((step) => `${step.stage}:${step.activity}`), [
+    'propose:propose_change',
+    'propose:propose_change',
+    'apply:apply_change',
+    'verify:verify_change',
+    'repair:repair_change',
+  ]);
+  assert.equal(result.steps[0].text, 'list_workspace({"path":"."}): {"entries":[]}');
+  assert.match(result.steps[1].text, /Proposed change \(2 files\): Add greeting module/);
+  assert.match(result.steps[2].text, /Applied 1 file in sandbox: src\/greet\.js/);
+  assert.match(result.steps[3].text, /Verification failed \(exit code 1\)\. AssertionError: boom/);
+  assert.match(result.steps[4].text, /Revised proposal: v2/);
+  assert.deepEqual(result.proposal, {
+    status: 'applied',
+    summary: 'Add greeting module',
+    digest,
+    scopeDigest,
+    files: [
+      { path: 'src/greet.js', kind: 'create' },
+      { path: 'old.txt', kind: 'delete' },
+    ],
+    totalBytes: 12,
+    verifyCommand: 'node --test',
+    approvalExpiresAt: 123456,
+  });
+  assert.deepEqual(result.verification, {
+    passed: false,
+    exitCode: 1,
+    repairCount: 1,
+    tail: 'AssertionError: boom',
+  });
+
+  // Approved-but-not-yet-applied proposal status + expiry for display.
+  const approved = workflowResult({
+    run: {},
+    activityRows: [rows[1], rows[2]],
+  });
+  assert.equal(approved.proposal.status, 'approved');
+  assert.equal(approved.proposal.approvalExpiresAt, 123456);
+  assert.equal(approved.verification, null);
+
+  const rejected = workflowResult({
+    run: {},
+    activityRows: [rows[1], row('wf-imp:host.approval:4', { action: 'reject' })],
+  });
+  assert.equal(rejected.proposal.status, 'rejected');
+  assert.equal(rejected.proposal.approvalExpiresAt, undefined);
+
+  // Refused apply status is surfaced without inventing a verification.
+  const refused = workflowResult({
+    run: {},
+    activityRows: [
+      rows[1],
+      row('wf-imp:kernel.system_step:apply_change:1', {
+        step: 1, output: { apply: { status: 'refused', reason: 'APPROVAL_EXPIRED', files: [] } },
+      }),
+    ],
+  });
+  assert.equal(refused.proposal.status, 'refused');
+  assert.match(refused.steps.at(-1).text, /Apply refused: APPROVAL_EXPIRED/);
+});

@@ -191,15 +191,22 @@ function makeTasks(script = {}) {
   };
 }
 
-function makeFlowkit({ available = true, result, error } = {}) {
+function makeFlowkit({ available = true, result, error, implResult, implError } = {}) {
   const calls = [];
+  const implementationCalls = [];
   return {
     calls,
+    implementationCalls,
     available: () => available,
     async startInvestigation(args) {
       calls.push(args);
       if (error) throw error;
       return result ?? { card_id: 'c-goal', run_id: 'wf-goal' };
+    },
+    async startImplementation(args) {
+      implementationCalls.push(args);
+      if (implError) throw implError;
+      return implResult ?? { card_id: 'c-change', run_id: 'wf-change' };
     },
   };
 }
@@ -392,4 +399,133 @@ test('POST goals executor failure maps to typed 503 FLOWKIT_UNAVAILABLE', async 
   const res = await callRoute(routes, 'POST', GOAL_URL, { text: 'Find x' });
   assert.equal(res.status, 503);
   assert.equal(res.body.code, 'FLOWKIT_UNAVAILABLE');
+});
+
+// ---------- POST /api/projects/:pid/changes (Phase 3 P3-3) ----------
+
+const CHANGE_URL = '/api/projects/p-1/changes';
+
+test('POST changes implement returns 202 and starts the implementation run', async () => {
+  const tasks = makeTasks({ json: { intent: 'implement' } });
+  const flowkit = makeFlowkit({ implResult: { card_id: 'c-change', run_id: 'wf-change' } });
+  const { routes } = bootApi({ tasks, flowkit });
+  const res = await callRoute(routes, 'POST', CHANGE_URL, { text: '  Add a retry helper  ' });
+  assert.equal(res.status, 202);
+  assert.deepEqual(res.body, { intent: 'implement', card_id: 'c-change', run_id: 'wf-change' });
+  assert.equal(flowkit.calls.length, 0);
+  assert.deepEqual(flowkit.implementationCalls, [{
+    project: { id: 'p-1', name: 'P1', path: '/tmp/p1', cards: {}, chats: {} },
+    goal: 'Add a retry helper',
+    confirmLocal: false,
+  }]);
+  assert.equal(tasks.calls.length, 1);
+});
+
+test('POST changes forwards confirm_local true to startImplementation', async () => {
+  const tasks = makeTasks({ json: { intent: 'implement' } });
+  const flowkit = makeFlowkit();
+  const { routes } = bootApi({ tasks, flowkit });
+  const res = await callRoute(routes, 'POST', CHANGE_URL, { text: 'Fix the parser', confirm_local: true });
+  assert.equal(res.status, 202);
+  assert.equal(flowkit.implementationCalls.length, 1);
+  assert.equal(flowkit.implementationCalls[0].confirmLocal, true);
+  assert.equal(flowkit.implementationCalls[0].goal, 'Fix the parser');
+});
+
+test('POST changes investigate returns typed 409 GOAL_NOT_IMPLEMENTABLE and starts nothing', async () => {
+  const tasks = makeTasks({ json: { intent: 'investigate' } });
+  const flowkit = makeFlowkit();
+  const { routes, board } = bootApi({ tasks, flowkit });
+  const res = await callRoute(routes, 'POST', CHANGE_URL, { text: 'Find where auth is checked' });
+  assert.equal(res.status, 409);
+  assert.equal(res.body.code, 'GOAL_NOT_IMPLEMENTABLE');
+  assert.equal(flowkit.implementationCalls.length, 0);
+  assert.equal(flowkit.calls.length, 0);
+  assert.equal(board.ensureCardCalls.length, 0);
+});
+
+test('POST changes question and unclear return 200 with the question and start nothing', async () => {
+  for (const [intent, question] of [
+    ['question', 'Which file should change?'],
+    ['unclear', 'What change do you want?'],
+  ]) {
+    const tasks = makeTasks({ json: { intent, question } });
+    const flowkit = makeFlowkit();
+    const { routes } = bootApi({ tasks, flowkit });
+    const res = await callRoute(routes, 'POST', CHANGE_URL, { text: 'Hmm something' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body, { intent, question });
+    assert.equal(flowkit.implementationCalls.length, 0);
+  }
+});
+
+test('POST changes validates bodies and bounds with 400', async () => {
+  const badBodies = [
+    ['/api/projects/p-1/changes', '{not json'],
+    [{ text: 'Change x', bogus: true }],
+    [{ text: '' }],
+    [{ text: '   ' }],
+    [{ text: 42 }],
+    [{ text: 'x'.repeat(4001) }],
+    [{ text: 'Change x', confirm_local: 'yes' }],
+    [[]],
+    [null],
+  ];
+  for (const body of badBodies) {
+    const tasks = makeTasks({ json: { intent: 'implement' } });
+    const flowkit = makeFlowkit();
+    const { routes } = bootApi({ tasks, flowkit });
+    const res = await callRoute(routes, 'POST', CHANGE_URL, body);
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(body)}`);
+    assert.equal(tasks.calls.length, 0);
+    assert.equal(flowkit.implementationCalls.length, 0);
+  }
+});
+
+test('POST changes unknown project, unavailable executor and classifier failure are typed', async () => {
+  const tasks = makeTasks({ json: { intent: 'implement' } });
+  const flowkit = makeFlowkit();
+  const { routes } = bootApi({ tasks, flowkit });
+  const notFound = await callRoute(routes, 'POST', '/api/projects/missing/changes', { text: 'Change x' });
+  assert.equal(notFound.status, 404);
+  assert.equal(tasks.calls.length, 0);
+
+  const unavailable = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'implement' } }),
+    flowkit: makeFlowkit({ available: false }),
+  }).routes, 'POST', CHANGE_URL, { text: 'Change x' });
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.body.code, 'FLOWKIT_UNAVAILABLE');
+
+  const invalid = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'question' } }),
+    flowkit: makeFlowkit(),
+  }).routes, 'POST', CHANGE_URL, { text: 'Change x' });
+  assert.equal(invalid.status, 503);
+  assert.equal(invalid.body.code, 'GOAL_INTENT_FAILED');
+
+  const runnerFail = await callRoute(bootApi({
+    tasks: makeTasks({ error: new Error('model down') }),
+    flowkit: makeFlowkit(),
+  }).routes, 'POST', CHANGE_URL, { text: 'Change x' });
+  assert.equal(runnerFail.status, 503);
+  assert.equal(runnerFail.body.code, 'GOAL_INTENT_FAILED');
+});
+
+test('POST changes maps startImplementation errors to typed 409 and 503', async () => {
+  const localConfirm = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'implement' } }),
+    flowkit: makeFlowkit({
+      implError: Object.assign(new Error('Confirm local'), { code: 'LOCAL_CONFIRMATION_REQUIRED' }),
+    }),
+  }).routes, 'POST', CHANGE_URL, { text: 'Change x' });
+  assert.equal(localConfirm.status, 409);
+  assert.equal(localConfirm.body.code, 'LOCAL_CONFIRMATION_REQUIRED');
+
+  const executor = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'implement' } }),
+    flowkit: makeFlowkit({ implError: new Error('socket exploded') }),
+  }).routes, 'POST', CHANGE_URL, { text: 'Change x' });
+  assert.equal(executor.status, 503);
+  assert.equal(executor.body.code, 'FLOWKIT_UNAVAILABLE');
 });
