@@ -1,13 +1,30 @@
 // Responsibility: knowledge base —— records table + detail (knowledge debt: injected but unused / used but still failed).
 // Records table: port of Beautiful UI's "Records Table" (MIT © Shane Levine) —— tags / sorting / relationship strength.
 import { useEffect, useState } from 'react';
+import type { CSSProperties } from 'react';
 import { Icon } from '../components/icons';
 import { Button } from '../components/Button';
 import { RecordsTable } from '../components/RecordsTable';
 import { Markdown } from '../components/Markdown';
 import { LoadingState } from '../components/LoadingState';
-import { invalidateKbNote, listKbNotes, searchKbNotes, setKbNoteStable, type DebtStatus, type KbNoteRow } from '../api/client';
+import {
+  approveMemory,
+  correctMemory,
+  deleteMemory,
+  invalidateKbNote,
+  listKbNotes,
+  listMemory,
+  rejectMemory,
+  revokeMemory,
+  searchKbNotes,
+  setKbNoteStable,
+  type DebtStatus,
+  type KbNoteRow,
+  type MemoryRecord,
+} from '../api/client';
 import { relTime } from '../store/projection';
+// @ts-expect-error pure helper ships no type declarations (allowJs is off by design)
+import { canApprove, canDelete, canRevoke, filterMemoryRecords, memoryContentPreview, memoryGroups, memoryProvenanceSummary, memoryStatusLabel, memoryStatusTone, normalizeMemoryRecord } from './memoryModel.mjs';
 
 function isPinned(n: KbNoteRow): boolean {
   return (n.tags ?? []).some((t) => t.toLowerCase() === 'stable');
@@ -41,6 +58,297 @@ type Filter = 'valid' | 'unused' | 'toxic';
 
 function strengthOf(n: KbNoteRow): { id: string; label: string } {
   return n.debt ? STRENGTH[n.debt.status] : { id: 'weak', label: '—' };
+}
+
+const MEMORY_FILTERS: Array<{ id: string; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'candidate', label: 'Candidates' },
+  { id: 'approved', label: 'Approved' },
+  { id: 'revoked', label: 'Revoked' },
+  { id: 'deleted', label: 'Deleted' },
+];
+
+const MEMORY_INPUT_STYLE: CSSProperties = {
+  width: '100%',
+  minWidth: 0,
+  background: 'var(--canvas)',
+  color: 'var(--text)',
+  border: '1px solid var(--line)',
+  borderRadius: '8px',
+  padding: '7px 10px',
+  fontSize: '13px',
+  fontFamily: 'var(--font)',
+};
+
+function memoryErrorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    const typed = error as Error & { code?: string };
+    return typed.code && !error.message.includes(typed.code)
+      ? `${error.message} (${typed.code})`
+      : error.message;
+  }
+  return String(error);
+}
+
+interface MemoryGroupView {
+  status: string;
+  label: string;
+  tone: string;
+  records: MemoryRecord[];
+}
+
+function ProjectMemorySection({ pid }: { pid: string }) {
+  const [records, setRecords] = useState<MemoryRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [filter, setFilter] = useState('all');
+  const [editing, setEditing] = useState<{ id: string; title: string; content: string } | null>(null);
+
+  const loadMemory = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const raw = await listMemory(pid);
+      const normalized = raw
+        .map((record) => normalizeMemoryRecord(record))
+        .filter(Boolean) as MemoryRecord[];
+      setRecords(normalized);
+    } catch (e) {
+      setError(memoryErrorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setEditing(null);
+    void loadMemory();
+  }, [pid]);
+
+  const runAction = async (record: MemoryRecord, action: () => Promise<MemoryRecord>) => {
+    setBusyId(record.id);
+    setError(null);
+    try {
+      await action();
+      if (editing?.id === record.id) setEditing(null);
+      await loadMemory();
+    } catch (e) {
+      setError(memoryErrorMessage(e));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const saveEdit = async (record: MemoryRecord) => {
+    if (!editing || editing.id !== record.id) return;
+    setBusyId(record.id);
+    setError(null);
+    try {
+      await correctMemory(record.id, {
+        title: editing.title.trim(),
+        content: editing.content.trim(),
+      });
+      setEditing(null);
+      await loadMemory();
+    } catch (e) {
+      setError(memoryErrorMessage(e));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const visible = filterMemoryRecords(records, { status: filter }) as MemoryRecord[];
+  const groups = memoryGroups(visible) as MemoryGroupView[];
+  const countFor = (status: string) => (
+    status === 'all' ? records.length : records.filter((record) => record.status === status).length
+  );
+
+  return (
+    <section
+      className="kb-grid"
+      style={{
+        flexShrink: 0,
+        maxHeight: '42vh',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: 10,
+        padding: '12px 16px',
+        overflow: 'hidden',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <h2 style={{ fontSize: 15, fontWeight: 650, letterSpacing: '-.01em' }}>Project memory</h2>
+        <span className="kb-stat">Reviewed, non-expired records are recalled</span>
+        <div className="filters" style={{ padding: 0, marginLeft: 'auto' }}>
+          {MEMORY_FILTERS.map((item) => (
+            <button
+              key={item.id}
+              className={'chip' + (filter === item.id ? ' active' : '')}
+              onClick={() => setFilter(item.id)}
+            >
+              {item.label}{countFor(item.id) ? ` ${countFor(item.id)}` : ''}
+            </button>
+          ))}
+        </div>
+      </div>
+      {error ? (
+        <div className="banner err" style={{ marginBottom: 0 }}>{error}</div>
+      ) : null}
+      <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {loading && records.length === 0 ? (
+          <div className="empty-state"><LoadingState variant="surfer" label="Loading project memory…" /></div>
+        ) : visible.length === 0 ? (
+          <div className="empty-state">
+            <div className="t">{records.length === 0 ? 'No project memory yet' : 'No memory records match this filter'}</div>
+            <div className="d">
+              {records.length === 0
+                ? 'Approved lessons and facts from this project appear here for owner review, correction, and revocation.'
+                : 'Switch the status filter to see other records.'}
+            </div>
+          </div>
+        ) : groups.map((group) => (
+          <div key={group.status}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, margin: '2px 0 6px' }}>
+              <span className={`wf-outcome-badge wf-tone-${group.tone}`}>{group.label}</span>
+              <span className="kb-stat">{group.records.length}</span>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {group.records.map((record) => {
+                const isEditing = editing?.id === record.id;
+                const busy = busyId === record.id;
+                return (
+                  <div
+                    key={record.id}
+                    style={{
+                      border: '1px solid var(--line)',
+                      borderRadius: 'var(--r-md)',
+                      background: 'var(--surface2)',
+                      padding: '10px 12px',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 6,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="tag">{record.kind}</span>
+                      <span style={{ fontWeight: 600, fontSize: 13, overflowWrap: 'anywhere' }}>
+                        {record.title || '(untitled)'}
+                      </span>
+                      <span className={`wf-outcome-badge wf-tone-${memoryStatusTone(record)}`}>
+                        {memoryStatusLabel(record)}
+                      </span>
+                      <span className="kb-stat">rev {record.revision}</span>
+                      {record.expired ? <span className="wf-outcome-badge wf-tone-bad">expired</span> : null}
+                      {record.expiresAt != null ? (
+                        <span className="kb-stat">Expires {new Date(record.expiresAt).toLocaleString()}</span>
+                      ) : null}
+                      <span className="kb-stat muted" style={{ marginLeft: 'auto' }}>
+                        {memoryProvenanceSummary(record)}
+                      </span>
+                    </div>
+                    {isEditing ? (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <input
+                          value={editing.title}
+                          onChange={(e) => setEditing({ ...editing, title: e.target.value })}
+                          placeholder="Title"
+                          aria-label="Memory title"
+                          style={MEMORY_INPUT_STYLE}
+                        />
+                        <textarea
+                          value={editing.content}
+                          onChange={(e) => setEditing({ ...editing, content: e.target.value })}
+                          placeholder="Content"
+                          aria-label="Memory content"
+                          rows={3}
+                          style={{ ...MEMORY_INPUT_STYLE, resize: 'vertical' }}
+                        />
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <Button variant="primary" mini disabled={busy} onClick={() => void saveEdit(record)}>
+                            Save
+                          </Button>
+                          <Button variant="ghost" mini disabled={busy} onClick={() => setEditing(null)}>
+                            Cancel
+                          </Button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <div
+                          style={{
+                            fontSize: 12.5,
+                            color: 'var(--text2)',
+                            whiteSpace: 'pre-wrap',
+                            overflowWrap: 'anywhere',
+                          }}
+                        >
+                          {memoryContentPreview(record.content, 240) || '(no content)'}
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                          {canApprove(record) && (
+                            <>
+                              <Button
+                                variant="primary"
+                                mini
+                                disabled={busy}
+                                onClick={() => void runAction(record, () => approveMemory(record.id))}
+                              >
+                                Approve
+                              </Button>
+                              <Button
+                                variant="plain"
+                                mini
+                                disabled={busy}
+                                onClick={() => void runAction(record, () => rejectMemory(record.id))}
+                              >
+                                Reject
+                              </Button>
+                            </>
+                          )}
+                          {canRevoke(record) && (
+                            <>
+                              <Button
+                                variant="plain"
+                                mini
+                                disabled={busy}
+                                onClick={() => void runAction(record, () => revokeMemory(record.id))}
+                              >
+                                Revoke
+                              </Button>
+                              <Button
+                                variant="plain"
+                                mini
+                                disabled={busy}
+                                onClick={() => void runAction(record, () => deleteMemory(record.id))}
+                              >
+                                Delete
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                mini
+                                disabled={busy}
+                                onClick={() => setEditing({ id: record.id, title: record.title, content: record.content })}
+                              >
+                                Edit
+                              </Button>
+                            </>
+                          )}
+                          {canDelete(record) && record.note ? (
+                            <span className="kb-stat muted">Note: {record.note}</span>
+                          ) : null}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 export function KnowledgeBaseView({ pid }: { pid: string }) {
@@ -261,6 +569,7 @@ export function KnowledgeBaseView({ pid }: { pid: string }) {
         </div>
         )}
       </div>
+      <ProjectMemorySection pid={pid} />
     </div>
   );
 }

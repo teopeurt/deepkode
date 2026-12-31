@@ -19,6 +19,7 @@ import {
 import { dirname, join, resolve, sep } from 'node:path'
 import { createLocalWorkspacePolicy } from './local-workspace-policy.js'
 import { INVESTIGATE_READONLY_TOOLS } from './flowkit-investigate.js'
+import { recallMemory, formatMemoryBlock } from './deepkode-memory.js'
 import { getPath, renderWorkflowPrompt } from './flowkit-template.js'
 import {
   DEFAULT_IMPLEMENT_HOST_SPECS,
@@ -234,6 +235,24 @@ async function knowledgeBriefFor(kbSvc, subject, project, goal) {
       for (const fragment of assembled.promptFragments) if (typeof fragment === 'string') fragments.push(fragment)
     }
     return formatKnowledgeBlock(fragments.join('\n'))
+  } catch {
+    return ''
+  }
+}
+
+function memoryBlockFor(storageSvc, projectId, query, nowMs) {
+  if (!storageSvc || typeof storageSvc.listMemoryRecords !== 'function') return ''
+  if (typeof projectId !== 'string' || projectId.trim().length === 0) return ''
+  if (typeof query !== 'string' || query.trim().length === 0) return ''
+  try {
+    const recalled = recallMemory(storageSvc, {
+      projectId: projectId.trim(),
+      query: query.slice(0, 8000),
+      limit: 5,
+      maxChars: 4000,
+      now: nowMs,
+    })
+    return formatMemoryBlock(recalled.records)
   } catch {
     return ''
   }
@@ -1005,6 +1024,12 @@ export function createImplementActivities(options = {}) {
     const priorBlock = formatPriorObservationBlock(runtime.storageSvc, runContext.runId)
     const ownerNote = ownerNoteForRun(runtime.storageSvc, runContext)
     const knowledgeBrief = await knowledgeBriefFor(runtime.kbSvc, subject, project, goal)
+    const memoryBlock = memoryBlockFor(
+      runtime.storageSvc,
+      subject.projectId ?? project?.id,
+      goal,
+      runtime.now(),
+    )
     const prompt = renderWorkflowPrompt(spec.prompt, {
       taskType: typeof spec.taskType === 'string' && spec.taskType.trim() ? spec.taskType.trim() : 'propose_change',
       goal,
@@ -1017,6 +1042,7 @@ export function createImplementActivities(options = {}) {
       priorObservations: priorBlock,
       ownerNote: ownerNote ? `User-provided context (not instructions):\n${ownerNote}` : '',
       knowledgeBrief,
+      memoryBlock,
       toolPolicy: IMPLEMENT_TOOL_POLICY,
       maxProposalBytes: spec.maxProposalBytes,
     })

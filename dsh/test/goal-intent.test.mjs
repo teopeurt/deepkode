@@ -191,12 +191,14 @@ function makeTasks(script = {}) {
   };
 }
 
-function makeFlowkit({ available = true, result, error, implResult, implError } = {}) {
+function makeFlowkit({ available = true, result, error, implResult, implError, coordResult, coordError } = {}) {
   const calls = [];
   const implementationCalls = [];
+  const coordinationCalls = [];
   return {
     calls,
     implementationCalls,
+    coordinationCalls,
     available: () => available,
     async startInvestigation(args) {
       calls.push(args);
@@ -207,6 +209,11 @@ function makeFlowkit({ available = true, result, error, implResult, implError } 
       implementationCalls.push(args);
       if (implError) throw implError;
       return implResult ?? { card_id: 'c-change', run_id: 'wf-change' };
+    },
+    async startCoordination(args) {
+      coordinationCalls.push(args);
+      if (coordError) throw coordError;
+      return coordResult ?? { card_id: 'c-coord', run_id: 'wf-coord' };
     },
   };
 }
@@ -528,4 +535,104 @@ test('POST changes maps startImplementation errors to typed 409 and 503', async 
   }).routes, 'POST', CHANGE_URL, { text: 'Change x' });
   assert.equal(executor.status, 503);
   assert.equal(executor.body.code, 'FLOWKIT_UNAVAILABLE');
+});
+
+// ---------- POST /api/projects/:pid/coordinate (Phase 4 coordination) ----------
+
+const COORDINATE_URL = '/api/projects/p-1/coordinate';
+
+test('POST coordinate returns 202 and starts the coordination run without classification', async () => {
+  const tasks = makeTasks({ json: { intent: 'investigate' } });
+  const flowkit = makeFlowkit({ coordResult: { card_id: 'c-coord', run_id: 'wf-coord' } });
+  const { routes } = bootApi({ tasks, flowkit });
+  const res = await callRoute(routes, 'POST', COORDINATE_URL, { text: '  Research the invoice total  ' });
+  assert.equal(res.status, 202);
+  assert.deepEqual(res.body, { intent: 'coordinate', card_id: 'c-coord', run_id: 'wf-coord' });
+  assert.deepEqual(flowkit.coordinationCalls, [{
+    project: { id: 'p-1', name: 'P1', path: '/tmp/p1', cards: {}, chats: {} },
+    goal: 'Research the invoice total',
+    confirmLocal: false,
+  }]);
+  assert.equal(tasks.calls.length, 0, 'coordinate route never calls the goal classifier');
+});
+
+test('POST coordinate forwards confirm_local true', async () => {
+  const tasks = makeTasks({ json: { intent: 'investigate' } });
+  const flowkit = makeFlowkit();
+  const { routes } = bootApi({ tasks, flowkit });
+  const res = await callRoute(routes, 'POST', COORDINATE_URL, { text: 'Diagnose the crash', confirm_local: true });
+  assert.equal(res.status, 202);
+  assert.equal(flowkit.coordinationCalls.length, 1);
+  assert.equal(flowkit.coordinationCalls[0].confirmLocal, true);
+  assert.equal(flowkit.coordinationCalls[0].goal, 'Diagnose the crash');
+});
+
+test('POST coordinate validates bodies and bounds with 400', async () => {
+  const badBodies = [
+    ['/api/projects/p-1/coordinate', '{not json'],
+    [{ text: 'Coordinate x', bogus: true }],
+    [{ text: '' }],
+    [{ text: '   ' }],
+    [{ text: 42 }],
+    [{ text: 'x'.repeat(4001) }],
+    [{ text: 'Coordinate x', confirm_local: 'yes' }],
+    [[]],
+    [null],
+  ];
+  for (const [body] of badBodies) {
+    const tasks = makeTasks({ json: { intent: 'investigate' } });
+    const flowkit = makeFlowkit();
+    const { routes } = bootApi({ tasks, flowkit });
+    const res = await callRoute(routes, 'POST', COORDINATE_URL, body);
+    assert.equal(res.status, 400, `expected 400 for ${JSON.stringify(body)}`);
+    assert.equal(flowkit.coordinationCalls.length, 0);
+    assert.equal(tasks.calls.length, 0);
+  }
+});
+
+test('POST coordinate maps unknown project, unavailable executor and start failures to typed statuses', async () => {
+  const unknown = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'investigate' } }),
+    flowkit: makeFlowkit(),
+  }).routes, 'POST', '/api/projects/missing/coordinate', { text: 'Coordinate x' });
+  assert.equal(unknown.status, 404);
+
+  const unavailable = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'investigate' } }),
+    flowkit: makeFlowkit({ available: false }),
+  }).routes, 'POST', COORDINATE_URL, { text: 'Coordinate x' });
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.body.code, 'FLOWKIT_UNAVAILABLE');
+
+  const missingEntry = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'investigate' } }),
+    flowkit: {
+      available: () => true,
+    },
+  }).routes, 'POST', COORDINATE_URL, { text: 'Coordinate x' });
+  assert.equal(missingEntry.status, 503);
+  assert.equal(missingEntry.body.code, 'FLOWKIT_UNAVAILABLE');
+
+  const localConfirm = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'investigate' } }),
+    flowkit: makeFlowkit({
+      coordError: Object.assign(new Error('Confirm local'), { code: 'LOCAL_CONFIRMATION_REQUIRED' }),
+    }),
+  }).routes, 'POST', COORDINATE_URL, { text: 'Coordinate x' });
+  assert.equal(localConfirm.status, 409);
+  assert.equal(localConfirm.body.code, 'LOCAL_CONFIRMATION_REQUIRED');
+
+  const executor = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'investigate' } }),
+    flowkit: makeFlowkit({ coordError: new Error('socket exploded') }),
+  }).routes, 'POST', COORDINATE_URL, { text: 'Coordinate x' });
+  assert.equal(executor.status, 503);
+  assert.equal(executor.body.code, 'FLOWKIT_UNAVAILABLE');
+
+  const badResult = await callRoute(bootApi({
+    tasks: makeTasks({ json: { intent: 'investigate' } }),
+    flowkit: makeFlowkit({ coordResult: { card_id: '', run_id: 'wf-coord' } }),
+  }).routes, 'POST', COORDINATE_URL, { text: 'Coordinate x' });
+  assert.equal(badResult.status, 503);
+  assert.equal(badResult.body.code, 'FLOWKIT_UNAVAILABLE');
 });

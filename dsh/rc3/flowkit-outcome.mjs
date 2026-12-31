@@ -210,6 +210,71 @@ const investigateLastText = (rows) => {
 const IMPLEMENT_STAGES = new Set(['propose', 'awaiting_approval', 'apply', 'verify', 'repair'])
 const IMPLEMENT_REFS = ['propose_change', 'repair_change', 'apply_change', 'verify_change']
 
+const COORD_REFS = ['coordinator_plan', 'coordinate_step', 'coordinator_synth']
+
+const coordRefBase = (ref) => {
+  for (const base of COORD_REFS) {
+    if (ref === base || ref.startsWith(`${base}:`) || ref.startsWith(`${base}#`)) return base
+  }
+  return null
+}
+
+const coordOutput = (base, state) => {
+  const output = isPlainObject(state?.output) ? state.output : null
+  if (!output) return null
+  if (base === 'coordinator_plan') {
+    if (isPlainObject(output.plan)) return output.plan
+    if (isPlainObject(output.coordinator_plan)) return output.coordinator_plan
+    if (typeof output.decision === 'string' && (Object.prototype.hasOwnProperty.call(output, 'plan') || Object.prototype.hasOwnProperty.call(output, 'reason'))) return output
+    return null
+  }
+  if (base === 'coordinate_step') {
+    if (isPlainObject(output.coordinate)) return output.coordinate
+    if (isPlainObject(output.coordination) && typeof output.coordination.decision === 'string') return output.coordination
+    if (typeof output.decision === 'string') return output
+    return null
+  }
+  if (isPlainObject(output.coordinator)) return output.coordinator
+  if (isPlainObject(output.coordinator_synth)) return output.coordinator_synth
+  if (isPlainObject(output.coordination) && typeof output.coordination.decision === 'string') return output.coordination
+  if (typeof output.decision === 'string' && (Object.prototype.hasOwnProperty.call(output, 'answer') || Object.prototype.hasOwnProperty.call(output, 'reason'))) return output
+  return null
+}
+
+const isCoordinationRef = (ref) => coordRefBase(ref) !== null
+
+const isCoordinationRun = (rows, templateId) => {
+  if (templateId === 'deepkode-coordination') return true
+  return rows.some((row) => !row.malformed && row.handler === 'kernel.system_step' && isCoordinationRef(row.ref))
+}
+
+const coordinationSynthAnswer = (rows) => {
+  let text = ''
+  for (const row of rows) {
+    if (row.malformed || row.handler !== 'kernel.system_step') continue
+    if (coordRefBase(row.ref) !== 'coordinator_synth') continue
+    const out = coordOutput('coordinator_synth', row.state)
+    if (out?.decision === 'finish' && isPlainObject(out.answer) && typeof out.answer.text === 'string' && out.answer.text.trim()) {
+      text = cleanText(out.answer.text, MAX_OUTCOME_REASON)
+    }
+  }
+  return text
+}
+
+const coordinationFailReason = (rows) => {
+  let text = ''
+  for (const row of rows) {
+    if (row.malformed || row.handler !== 'kernel.system_step') continue
+    const base = coordRefBase(row.ref)
+    if (!base) continue
+    const out = coordOutput(base, row.state)
+    if (out?.decision === 'fail' && typeof out.reason === 'string' && out.reason.trim()) {
+      text = cleanText(out.reason, MAX_OUTCOME_REASON)
+    }
+  }
+  return text
+}
+
 const implementRefBase = (ref) => {
   for (const base of IMPLEMENT_REFS) {
     if (ref === base || ref.startsWith(`${base}:`) || ref.startsWith(`${base}#`)) return base
@@ -529,7 +594,7 @@ const transitionsFor = (run, transitions) => {
  * Optional `transitions` reuses detail's already-computed transition list;
  * optional `artifactsStatus` mirrors `detail.diagnostics.artifacts_status`.
  */
-export function goalOutcome({ status, stage, run, activityRows, transitions, artifactsStatus } = {}) {
+export function goalOutcome({ status, stage, run, activityRows, transitions, artifactsStatus, templateId, workflowTemplate } = {}) {
   const snapshot = isPlainObject(run) ? run : {}
   const rawStatus = typeof status === 'string' && status.trim() ? status : snapshot.status
   const rawStage = typeof stage === 'string' && stage.trim() ? stage : snapshot.stage
@@ -540,6 +605,13 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
   const info = implementInfo(rows)
   const implementRun = info.implementSeen || IMPLEMENT_STAGES.has(stageName)
   const implementVerified = info.verification && info.verification.passed === true ? 'recorded' : verified
+  const coordinationRun = !implementRun && isCoordinationRun(
+    rows,
+    templateId
+      ?? (isPlainObject(workflowTemplate) ? workflowTemplate.id : undefined)
+      ?? snapshot.templateId
+      ?? (isPlainObject(snapshot.workflowTemplate) ? snapshot.workflowTemplate.id : undefined),
+  )
 
   if (statusName === 'Cancelled') {
     return { state: 'cancelled', reason: 'Workflow run was cancelled.', source: 'engine', verified: implementRun ? implementVerified : verified }
@@ -601,6 +673,15 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
 
   if (statusName === 'Completed') {
     if (stageName === 'done') {
+      if (coordinationRun) {
+        const synth = coordinationSynthAnswer(rows)
+        return {
+          state: 'succeeded',
+          reason: boundedReason(synth, 'Completed'),
+          source: 'coordination',
+          verified: 'none',
+        }
+      }
       if (implementRun) {
         if (info.verification && info.verification.passed === true) {
           return {
@@ -626,6 +707,19 @@ export function goalOutcome({ status, stage, run, activityRows, transitions, art
         return { state: 'succeeded', reason: boundedReason(synthesis, 'Completed'), source: 'synthesize', verified }
       }
       return { state: 'succeeded', reason: 'Completed', source: 'engine', verified }
+    }
+
+    if (coordinationRun) {
+      const failReason = coordinationFailReason(rows)
+      const fallback = stageName
+        ? `Workflow ended at stage '${stageName}' without a stored explanation.`
+        : 'Workflow ended without a stored explanation.'
+      return {
+        state: 'unsuccessful',
+        reason: boundedReason(failReason, fallback),
+        source: 'coordination',
+        verified: 'none',
+      }
     }
 
     const budgetText = investigateBudgetText(rows)

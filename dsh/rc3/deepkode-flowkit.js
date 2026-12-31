@@ -59,6 +59,12 @@ import {
   latestProposalForRun,
   mergeImplementHandlers,
 } from './flowkit-implement.js'
+import {
+  COORD_DEFINITION_ID,
+  compileCoordinateDefinition,
+  normalizeCoordinateTemplate,
+} from './flowkit-coordinate-template.js'
+import { createCoordinationActivities, mergeCoordinationHandlers } from './flowkit-coordination.js'
 import { goalOutcome } from './flowkit-outcome.mjs'
 import { workflowResult } from './flowkit-result.mjs'
 import {
@@ -480,6 +486,24 @@ export function createFlowkitService({
     return normalizeImplementTemplate({})
   }
 
+  /** Stored coordination template row (id deepkode-coordination) or defaults pinned in code. */
+  function activeCoordinateTemplate() {
+    try {
+      if (typeof storage.getWorkflowDefinition === 'function') {
+        const row = storage.getWorkflowDefinition(COORD_DEFINITION_ID)
+        if (row && typeof row.definition_json === 'string' && row.definition_json.trim().length > 0) {
+          const parsed = JSON.parse(row.definition_json)
+          if (isPlainObject(parsed) && (parsed.id === undefined || parsed.id === COORD_DEFINITION_ID)) {
+            return normalizeCoordinateTemplate(parsed)
+          }
+        }
+      }
+    } catch {
+      // corrupt/missing stored row -> pinned defaults
+    }
+    return normalizeCoordinateTemplate({})
+  }
+
   // ---------- Human update validation / wait identity / view ----------
 
   const parseContext = (row) => {
@@ -785,7 +809,14 @@ export function createFlowkitService({
         ...(cfg.stateDir ? { stateDir: cfg.stateDir } : {}),
         ...(cfg.sandboxRoot ? { sandboxRoot: cfg.sandboxRoot } : {}),
       })
-      return mergeImplementHandlers(mergeInvestigateHandlers(base, investigate), implement)
+      const coordination = createCoordinationActivities({
+        ...(activityContext ?? {}),
+        ...(kb !== undefined ? { kb } : {}),
+      })
+      return mergeCoordinationHandlers(
+        mergeImplementHandlers(mergeInvestigateHandlers(base, investigate), implement),
+        coordination,
+      )
     }
     if (injectedActivities) return templateActivities(injectedActivities)
     if (activities) return templateActivities(activities)
@@ -1337,6 +1368,127 @@ export function createFlowkitService({
     return { card_id: card.id, run_id: runId }
   }
 
+  /**
+   * Goal-first coordination variant: same card/linkage/confirm-local/namespace
+   * semantics as startInvestigation, but pins the deepkode-coordination
+   * portable definition and complete host template on the run.
+   */
+  async function startCoordination({ project, goal, title, confirmLocal, cardId } = {}) {
+    assertAvailable()
+    const pid = project?.id
+    if (!pid) throw flowkitError('a registered project is required to start a coordination', 'FLOWKIT_INVALID_REQUEST')
+    if (typeof goal !== 'string' || goal.trim().length === 0) {
+      throw flowkitError('a coordination goal is required', 'FLOWKIT_INVALID_REQUEST')
+    }
+    const nextGoal = goal
+    if (cfg.localMode) {
+      if (confirmLocal !== true) {
+        throw flowkitError('Confirm editing the original local directory before starting a workflow card', 'LOCAL_CONFIRMATION_REQUIRED')
+      }
+      tasks.assertLocalCardReady({ project_id: pid })
+    }
+    const handlers = await resolveActivities()
+    if (!handlers) {
+      throw flowkitError('FlowKit activity handlers are not available (no createFlowkitActivities implementation)', 'FLOWKIT_ACTIVITIES_MISSING')
+    }
+
+    let card
+    let nextTitle
+    let nextDescription
+    if (cardId) {
+      const latest = storage.getWorkflowRunByCard(cfg.namespace, cardId)
+      if (latest && !TERMINAL_STATUSES.has(latest.status)) {
+        throw flowkitError(`a workflow already exists for card '${cardId}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+      card = board.projection.projects?.[pid]?.cards?.[cardId]
+      if (!card) throw flowkitError(`card '${cardId}' not in project '${pid}'`, 'FLOWKIT_INVALID_REQUEST')
+      nextTitle = (typeof title === 'string' && title.trim().length > 0) ? title.trim() : (card.title ?? '(untitled)')
+      nextDescription = nextGoal
+    } else {
+      const created = Date.now()
+      const newId = `c-${created.toString(36)}-${randomUUID().slice(0, 4)}`
+      nextTitle = (typeof title === 'string' && title.trim().length > 0) ? title.trim() : deriveInvestigateTitle(nextGoal)
+      nextDescription = nextGoal
+      card = {
+        id: newId,
+        title: nextTitle,
+        description: nextDescription,
+        kind: 'workflow',
+        milestone: null,
+        criteria: null,
+        deps: [],
+        created_at: created,
+      }
+      board.ensureCard(pid, card)
+      storage.upsertCard({
+        id: newId, project_id: pid, title: card.title, description: card.description,
+        kind: 'workflow', milestone: null, criteria: null, deps: [], budget: null, created_at: created,
+      })
+    }
+
+    await ensureBridge(handlers)
+
+    if (cardId) {
+      const latest = storage.getWorkflowRunByCard(cfg.namespace, card.id)
+      if (latest && !TERMINAL_STATUSES.has(latest.status)) {
+        throw flowkitError(`a workflow already exists for card '${card.id}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+    }
+
+    const runId = `wf-${randomUUID()}`
+    const workflowTemplate = activeCoordinateTemplate()
+    const definitionJson = JSON.stringify(compileCoordinateDefinition(workflowTemplate))
+    try {
+      storage.createWorkflowRun({
+        run_id: runId, namespace: cfg.namespace, card_id: card.id, project_id: pid,
+        status: 'Starting', stage: 'plan', run_json: '{}',
+        context_json: JSON.stringify({
+          projectId: pid, cardId: card.id, organizationId: pid, title: nextTitle, description: nextDescription,
+          localMode: cfg.localMode, handlerRegistryVersion: cfg.handlerRegistryVersion,
+          workflowTemplate: JSON.parse(JSON.stringify(workflowTemplate)),
+        }),
+      })
+    } catch (error) {
+      if (/UNIQUE/.test(String(error?.message))) {
+        throw flowkitError(`a workflow already exists for card '${card.id}' in namespace '${cfg.namespace}'`, 'WORKFLOW_ALREADY_EXISTS')
+      }
+      throw error
+    }
+
+    if (cardId) {
+      storage.upsertCard({
+        id: card.id, project_id: pid, title: nextTitle, description: nextDescription,
+        kind: card.kind ?? 'workflow', milestone: card.milestone ?? null,
+        criteria: card.criteria ?? null, deps: card.deps ?? [], budget: card.budget ?? null,
+        created_at: card.created_at ?? Date.now(),
+      })
+      card.title = nextTitle
+      card.description = nextDescription
+    }
+
+    const subject = {
+      projectId: pid,
+      cardId: card.id,
+      organizationId: pid,
+      workspace: project.path ?? null,
+      title: nextTitle,
+      description: nextDescription,
+      goal: nextDescription,
+      localMode: cfg.localMode,
+      handlerRegistryVersion: cfg.handlerRegistryVersion,
+    }
+    launchDriver(runId, () => client.startKernel({
+      namespace: cfg.namespace,
+      runId,
+      definitionJson,
+      inputJson: JSON.stringify(subject),
+    }).then((started) => {
+      if (isStopped(runId)) return
+      return persistSnapshot(runId, started?.run)
+    }))
+    return { card_id: card.id, run_id: runId }
+  }
+
   async function getWorkflow(runId) {
     const row = storage.getWorkflowRun(runId)
     if (!row) throw flowkitError(`workflow run '${runId}' not found`, 'FLOWKIT_NOT_FOUND')
@@ -1685,6 +1837,8 @@ export function createFlowkitService({
           ? 'unavailable'
           : 'none'
 
+    const workflowTemplate = isPlainObject(context.workflowTemplate) ? context.workflowTemplate : null
+    const templateId = workflowTemplate && typeof workflowTemplate.id === 'string' ? workflowTemplate.id : undefined
     const outcome = goalOutcome({
       status: run?.status ?? row.status,
       stage: run?.stage ?? row.stage,
@@ -1692,8 +1846,10 @@ export function createFlowkitService({
       activityRows: runRows,
       transitions,
       artifactsStatus,
+      templateId,
+      workflowTemplate,
     })
-    const result = workflowResult({ run, activityRows: runRows })
+    const result = workflowResult({ run, activityRows: runRows, templateId, workflowTemplate })
 
     return {
       brief,
@@ -1829,6 +1985,7 @@ export function createFlowkitService({
     startWorkflow,
     startInvestigation,
     startImplementation,
+    startCoordination,
     getWorkflow,
     updateWorkflow,
     cancelWorkflow,

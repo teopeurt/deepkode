@@ -39,6 +39,7 @@ export const INVESTIGATE_PROMPT_VARIABLES = Object.freeze([
   'priorObservations',
   'ownerNote',
   'knowledgeBrief',
+  'memoryBlock',
   'toolPolicy',
 ])
 
@@ -55,6 +56,7 @@ export const DEFAULT_INVESTIGATE_PROMPT = [
   '{{priorObservations}}',
   '{{ownerNote}}',
   '{{knowledgeBrief}}',
+  '{{memoryBlock}}',
   '',
   'Decide the next bounded investigation step. Request one read-only workspace tool with action "tool", ask the owner a focused question with action "ask", or return a cited answer with action "finish".',
   'Return one JSON object and nothing else: {"action":"tool"|"ask"|"finish","tool":{"name":"list_workspace"|"search_workspace_text"|"read_workspace_text","args":{...}},"question":"...","answer":{"text":"...","evidence":[{"path":"...","line":1,"quote":"..."}]}}',

@@ -1039,6 +1039,138 @@ test('workflowResult orders by stage then operation key, skips malformed rows, a
   assert.deepEqual(empty, { summary: '', steps: [], evidence: [], truncated: false });
 });
 
+test('workflowResult maps coordination plan, specialist observations/finishes, synth and tasks', () => {
+  const plan = {
+    tasks: [
+      { id: 't1', role: 'researcher', goal: 'read notes', dependsOn: [] },
+      { id: 't2', role: 'reviewer', goal: 'review notes', dependsOn: ['t1'] },
+      { id: 't3', role: 'reasoner', goal: 'wait', dependsOn: [] },
+    ],
+  };
+  const rows = [
+    row('wf-coord:kernel.system_step:coordinator_plan:1', {
+      output: { plan: { decision: 'dispatch', plan } },
+      session_id: 'task-plan',
+    }),
+    row('wf-coord:kernel.system_step:coordinate_step:1', {
+      output: {
+        coordinate: {
+          decision: 'continue', taskId: 't1', role: 'researcher',
+          observation: 'read_workspace_text({"path":"notes.txt"}) -> total 120',
+        },
+      },
+      session_id: 'task-1',
+    }),
+    row('wf-coord:kernel.system_step:coordinate_step:2', {
+      output: {
+        coordinate: {
+          decision: 'synthesize', taskId: 't2', role: 'reviewer',
+          taskResult: { taskId: 't2', answer: { text: 'reviewed evidence', evidence: [] } },
+        },
+      },
+      session_id: 'task-2',
+    }),
+    row('wf-coord:kernel.system_step:coordinator_synth:1', {
+      output: {
+        coordinator: {
+          decision: 'finish',
+          answer: {
+            text: 'The invoice total is 120',
+            evidence: [{ path: 'notes.txt', line: 1, quote: 'total 120' }],
+          },
+        },
+      },
+      session_id: 'task-synth',
+    }),
+  ];
+  const result = workflowResult({ run: {}, activityRows: rows });
+  assert.deepEqual(result.steps, [
+    { stage: 'plan', activity: 'coordinator_plan', sessionId: 'task-plan', text: 'Coordinated plan: 3 tasks: t1 researcher: read notes; t2 reviewer: review notes; t3 reasoner: wait' },
+    { stage: 'coordinate', activity: 'coordinate_step', sessionId: 'task-1', text: 'task t1 researcher: read_workspace_text({"path":"notes.txt"}) -> total 120' },
+    { stage: 'coordinate', activity: 'coordinate_step', sessionId: 'task-2', text: 'task t2 reviewer finished: reviewed evidence' },
+    { stage: 'synth', activity: 'coordinator_synth', sessionId: 'task-synth', text: 'Synthesis: The invoice total is 120' },
+  ]);
+  assert.equal(result.summary, 'The invoice total is 120');
+  assert.deepEqual(result.evidence, ['notes.txt:1 — total 120']);
+  assert.deepEqual(result.tasks, [
+    { id: 't1', role: 'researcher', dependsOn: [], status: 'pending' },
+    { id: 't2', role: 'reviewer', dependsOn: ['t1'], status: 'done', summary: 'reviewed evidence' },
+    { id: 't3', role: 'reasoner', dependsOn: [], status: 'pending' },
+  ]);
+  assert.equal(result.truncated, false);
+});
+
+test('GET detail exposes coordination outcome, result steps, tasks and evidence', async () => {
+  const fixture = makeService({ readSessionEvents: async () => [] });
+  const plan = {
+    tasks: [
+      { id: 't1', role: 'researcher', goal: 'read notes', dependsOn: [] },
+      { id: 't2', role: 'reviewer', goal: 'review notes', dependsOn: ['t1'] },
+    ],
+  };
+  const template = { id: 'deepkode-coordination', initialStage: 'plan', stages: {} };
+  try {
+    addRun(fixture.storage, {
+      runId: 'wf-coord-detail',
+      status: 'Completed',
+      stage: 'done',
+      context: { projectId: 'p-1', cardId: 'c-1', organizationId: 'p-1', workflowTemplate: template },
+      run: {
+        status: 'Completed',
+        stage: 'done',
+        projections: { kernelState: { events: transitionEvents([[1, 'synth', 'done', 'finish']]) } },
+      },
+    });
+    addActivity(fixture.storage, 'wf-coord-detail', 'wf-coord-detail:kernel.system_step:coordinator_plan:1', {
+      output: { plan: { decision: 'dispatch', plan } },
+      session_id: 'task-plan',
+    }, 1);
+    addActivity(fixture.storage, 'wf-coord-detail', 'wf-coord-detail:kernel.system_step:coordinate_step:1', {
+      output: {
+        coordinate: {
+          decision: 'synthesize', taskId: 't1', role: 'researcher',
+          taskResult: { taskId: 't1', answer: { text: 'found total 120', evidence: [] } },
+        },
+      },
+      session_id: 'task-1',
+    }, 2);
+    addActivity(fixture.storage, 'wf-coord-detail', 'wf-coord-detail:kernel.system_step:coordinator_synth:1', {
+      output: {
+        coordinator: {
+          decision: 'finish',
+          answer: {
+            text: 'The invoice total is 120',
+            evidence: [{ path: 'notes.txt', line: 1, quote: 'total 120' }],
+          },
+        },
+      },
+      session_id: 'task-synth',
+    }, 3);
+
+    const view = await fixture.service.getWorkflow('wf-coord-detail');
+    assert.deepEqual(view.outcome, {
+      state: 'succeeded',
+      reason: 'The invoice total is 120',
+      source: 'coordination',
+      verified: 'none',
+    });
+    assert.equal(view.result.summary, 'The invoice total is 120');
+    assert.deepEqual(view.result.steps, [
+      { stage: 'plan', activity: 'coordinator_plan', sessionId: 'task-plan', text: 'Coordinated plan: 2 tasks: t1 researcher: read notes; t2 reviewer: review notes' },
+      { stage: 'coordinate', activity: 'coordinate_step', sessionId: 'task-1', text: 'task t1 researcher finished: found total 120' },
+      { stage: 'synth', activity: 'coordinator_synth', sessionId: 'task-synth', text: 'Synthesis: The invoice total is 120' },
+    ]);
+    assert.deepEqual(view.result.evidence, ['notes.txt:1 — total 120']);
+    assert.deepEqual(view.result.tasks, [
+      { id: 't1', role: 'researcher', dependsOn: [], status: 'done', summary: 'found total 120' },
+      { id: 't2', role: 'reviewer', dependsOn: ['t1'], status: 'pending' },
+    ]);
+    assert.equal(view.detail.diagnostics.artifacts_status, 'none');
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test('workflowResult maps implement proposal, verification and propose/apply/verify/repair steps', () => {
   const digest = 'a'.repeat(64);
   const scopeDigest = 'b'.repeat(64);
