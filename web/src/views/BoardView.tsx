@@ -17,7 +17,7 @@ import { NewTaskModal } from '../components/modals/NewTaskModal';
 // @ts-expect-error pure board module ships no type declarations (allowJs is off by design)
 import { boardColumns, canRetryWorkflow, workflowPill } from './workflowBoard.mjs';
 // @ts-expect-error pure goal-intake helpers ship no type declarations (allowJs is off by design)
-import { buildGoalRequest, interpretGoalResponse } from './goalIntake.mjs';
+import { buildGoalRequest, interpretChangeResponse, interpretGoalResponse } from './goalIntake.mjs';
 
 interface BoardColumn {
   id: string;
@@ -55,6 +55,7 @@ export function BoardView({ pid }: { pid: string }) {
   const [goalError, setGoalError] = useState('');
   const [goalQuestion, setGoalQuestion] = useState<{ intent: string; question: string } | null>(null);
   const [goalModalText, setGoalModalText] = useState<string | null>(null);
+  const [goalChangeChoice, setGoalChangeChoice] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -142,8 +143,7 @@ export function BoardView({ pid }: { pid: string }) {
       }
       if (result.mode === 'open_modal') {
         setGoalBusy(false);
-        setGoalText('');
-        setGoalModalText(text);
+        setGoalChangeChoice(text);
         return;
       }
       if (result.mode === 'question') {
@@ -161,6 +161,49 @@ export function BoardView({ pid }: { pid: string }) {
         code: err?.code,
       });
       setGoalError(interpreted.mode === 'error' ? (interpreted.error || 'Goal request failed') : (err?.message || 'Goal request failed'));
+    }
+  };
+
+  const startChangeRun = async () => {
+    const text = (goalChangeChoice ?? goalText).trim();
+    if (!text || goalBusy) return;
+    if (localMode && !goalConfirmLocal) {
+      setGoalError('Confirm editing the original local directory before starting a change run.');
+      return;
+    }
+    setGoalBusy(true);
+    setGoalError('');
+    setGoalQuestion(null);
+    try {
+      const request = buildGoalRequest(text, localMode ? goalConfirmLocal : false);
+      const body = await api.submitChange(pid, request);
+      const looksStarted = Boolean(body && typeof (body as { card_id?: unknown }).card_id === 'string');
+      const interpreted = interpretChangeResponse(looksStarted ? 202 : 200, body);
+      if (interpreted.mode === 'started') {
+        setGoalBusy(false);
+        setGoalText('');
+        setGoalChangeChoice(null);
+        const projection = useProjection.getState();
+        void projection.loadProject(pid).then(() => projection.loadCard(interpreted.cardId));
+        useUi.getState().setRoute({ openId: interpreted.cardId, tab: 'result' });
+        writeHash(pid, 'board', interpreted.cardId, 'result');
+        toast('Change run started — approval required');
+        return;
+      }
+      setGoalBusy(false);
+      if (interpreted.mode === 'question') {
+        setGoalQuestion({ intent: interpreted.intent, question: interpreted.question });
+      } else {
+        setGoalError(interpreted.error || 'Change request failed');
+      }
+    } catch (e) {
+      setGoalBusy(false);
+      const err = e as { status?: number; code?: string; detail?: string; message?: string };
+      const interpreted = interpretChangeResponse(err?.status ?? 503, {
+        error: err?.detail ?? err?.message ?? 'Change request failed',
+        code: err?.code,
+      });
+      setGoalError(interpreted.mode === 'error' ? (interpreted.error || 'Change request failed') : (err?.message || 'Change request failed'));
     }
   };
 
@@ -184,7 +227,7 @@ export function BoardView({ pid }: { pid: string }) {
         rows={2}
         value={goalText}
         disabled={goalBusy}
-        onChange={(e) => { setGoalText(e.target.value); setGoalError(''); setGoalQuestion(null); }}
+        onChange={(e) => { setGoalText(e.target.value); setGoalError(''); setGoalQuestion(null); setGoalChangeChoice(null); }}
         placeholder="Describe a goal: investigate the codebase, or implement a change"
         style={{
           width: '100%',
@@ -232,6 +275,29 @@ export function BoardView({ pid }: { pid: string }) {
           }}
         >
           <strong>{goalQuestion.intent === 'unclear' ? 'Clarify' : 'Question'}:</strong> {goalQuestion.question}
+        </div>
+      ) : null}
+      {goalChangeChoice ? (
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', fontSize: 12.5 }}>
+          <span style={{ color: 'var(--text2)' }}>
+            This reads as a change request — it runs with an owner approval gate and applies only in a sandbox.
+          </span>
+          <button
+            type="button"
+            className="btn mini primary"
+            disabled={goalBusy || (localMode && !goalConfirmLocal)}
+            onClick={() => { void startChangeRun(); }}
+          >
+            {goalBusy ? 'Starting…' : 'Start change run (needs approval)'}
+          </button>
+          <button
+            type="button"
+            className="btn mini"
+            disabled={goalBusy}
+            onClick={() => { setGoalChangeChoice(null); setGoalModalText(goalChangeChoice); }}
+          >
+            Create task instead
+          </button>
         </div>
       ) : null}
     </div>
