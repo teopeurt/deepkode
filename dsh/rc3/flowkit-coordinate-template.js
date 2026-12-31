@@ -18,7 +18,7 @@ export const COORD_DEFINITION_ID = 'deepkode-coordination'
 export const DEFAULT_COORD_MAX_TASKS = 4
 export const DEFAULT_COORD_MAX_STEPS = 16
 export const DEFAULT_COORD_MAX_MODEL_CALLS = 24
-export const DEFAULT_COORD_MAX_TASK_STEPS = 4
+export const DEFAULT_COORD_MAX_TASK_STEPS = 8
 export const MAX_COORD_TASKS = 32
 export const MAX_COORD_STEPS = 64
 export const MAX_COORD_MODEL_CALLS = 256
@@ -124,6 +124,8 @@ export const DEFAULT_COORD_STEP_PROMPT = [
   'Decide the next bounded step for the current task. Request one allowed read-only workspace tool with action "tool", or return a cited result with action "finish".',
   'Return one JSON object and nothing else: {"action":"tool","tool":{"name":"<allowed tool>","args":{...}}} or {"action":"finish","answer":{"text":"...","evidence":[{"path":"...","line":1,"quote":"..."}]}}.',
   'Only request tools allowed for role {{role}}. Finish answer text is 1-4000 characters and evidence is at most 20 workspace-relative entries. Unknown fields are rejected.',
+  'Handoff results and prior observations already contain what earlier steps retrieved: when they cover the task goal, return action "finish" with a cited answer instead of reading the same files again.',
+  'Never repeat an identical tool call (same tool name and arguments) for a task — repeats are rejected and count against the task step budget; choose a different read-only call or finish.',
   'Do not call tools directly: the host executes the one read-only workspace tool you request.',
 ].join('\n')
 
